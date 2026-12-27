@@ -26,6 +26,9 @@ istediği için bunları `PadreEdge.cmd` profiline kur; yalnızca resmî eklenti
 `PadreTerminal.exe` ile **aynı klasörde** `cookies.txt` veya `cookies.json` varsa uygulama açılışta bu
 cookie'leri WebView2 oturumuna ekler. `cookies.txt` Netscape biçimini, JSON ise aşağıdaki yapıyı kabul eder:
 
+Otomatik arama çalışmazsa `cookies.txt` veya `.json` dosyasını **PadreTerminal.exe'nin üzerine sürükleyip
+bırakın**. Uygulama dosya yolunu kullanır ve cookie'leri WebView2 profilinde kalıcı olarak kaydeder.
+
 ```json
 {
   "cookies": [

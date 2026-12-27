@@ -62,12 +62,14 @@ bool g_minimized = false;
 
 constexpr UINT kMsgBrowserGone = WM_APP + 2;
 constexpr UINT kMsgCrashLoop = WM_APP + 3;
+constexpr ULONG kCookieDropData = 0x50414443; // "PADC"
 
 // --- Calisma zamani secenekleri, log, yardimcilar -------------------------------
 // URL yardimcilari (ExtractHttpsHost, izin listeleri ...) logic.h'ye tasindi.
 using padre::ToLower;
 
 padre::Options g_opt;
+std::filesystem::path g_cookieImportPath;
 std::wstring g_baseTitle = kAppTitle;
 double g_savedZoom = 0.0;  // 0 = kayit yok
 
@@ -203,6 +205,17 @@ std::filesystem::path FindCookieImportFile() {
     return jsonFiles.empty() ? std::filesystem::path() : jsonFiles.front();
 }
 
+std::filesystem::path FindCookieImportArg(const padre::Options& options) {
+    for (const auto& arg : options.unknown) {
+        const std::filesystem::path path(arg);
+        const std::wstring extension = padre::ToLower(path.extension().wstring());
+        if (extension != L".txt" && extension != L".json") continue;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec)) return path;
+    }
+    return {};
+}
+
 COREWEBVIEW2_COOKIE_SAME_SITE_KIND CookieSameSite(const std::string& sameSite) {
     if (sameSite == "none" || sameSite == "no_restriction") {
         return COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE;
@@ -211,10 +224,8 @@ COREWEBVIEW2_COOKIE_SAME_SITE_KIND CookieSameSite(const std::string& sameSite) {
     return COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
 }
 
-void ImportCookiesFromExeDir(ICoreWebView2* webview) {
-    const std::filesystem::path cookiePath = FindCookieImportFile();
-    if (cookiePath.empty()) return;
-
+void ImportCookiesFromPath(ICoreWebView2* webview,
+                           const std::filesystem::path& cookiePath) {
     const std::wstring text = ReadTextFileUtf8(cookiePath.wstring());
     std::vector<padre::CookieRecord> cookies;
     if (text.empty() || !padre::ParseCookieImportText(WideToUtf8(text), cookies)) {
@@ -285,6 +296,11 @@ void ImportCookiesFromExeDir(ICoreWebView2* webview) {
         MessageBoxW(g_mainHwnd, L"Cookie dosyasındaki cookie'ler WebView2'ye eklenemedi.",
                     kAppTitle, MB_OK | MB_ICONWARNING);
     }
+}
+
+void ImportCookiesFromExeDir(ICoreWebView2* webview) {
+    const std::filesystem::path cookiePath = FindCookieImportFile();
+    if (!cookiePath.empty()) ImportCookiesFromPath(webview, cookiePath);
 }
 
 // Sayfa script'i: exe'nin yanindaki lite-main.js (bir kez okunur). --safe: bos.
@@ -686,6 +702,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_SETFOCUS:
         if (g_mainController) g_mainController->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         return 0;
+    case WM_COPYDATA: {
+        const auto* copyData = reinterpret_cast<COPYDATASTRUCT*>(lParam);
+        if (!copyData || copyData->dwData != kCookieDropData ||
+            copyData->cbData < sizeof(wchar_t) || !copyData->lpData) {
+            return FALSE;
+        }
+        const auto* rawPath = static_cast<const wchar_t*>(copyData->lpData);
+        const size_t chars = copyData->cbData / sizeof(wchar_t);
+        const size_t length = (chars > 0 && rawPath[chars - 1] == L'\0') ? chars - 1 : chars;
+        g_cookieImportPath = std::wstring(rawPath, length);
+        if (g_mainWebView) ImportCookiesFromPath(g_mainWebView.Get(), g_cookieImportPath);
+        return TRUE;
+    }
     case kMsgBrowserGone:
         MessageBoxW(hwnd, L"WebView2 süreci kapandı. Uygulama kapanacak; yeniden aç.",
                     kAppTitle, MB_OK | MB_ICONERROR);
@@ -823,7 +852,11 @@ HRESULT OnControllerCreated(HRESULT ctrlHr, ICoreWebView2Controller* ctrl) {
 
     if (!g_mainWebView) return S_OK;
 
-    ImportCookiesFromExeDir(g_mainWebView.Get());
+    if (g_cookieImportPath.empty()) {
+        ImportCookiesFromExeDir(g_mainWebView.Get());
+    } else {
+        ImportCookiesFromPath(g_mainWebView.Get(), g_cookieImportPath);
+    }
     ApplyLockedSettings(g_mainWebView.Get(), g_opt.devtools);
 
     AttachSecurityAndPerfHandlers(g_mainWebView.Get(), false, g_mainHwnd);
@@ -874,6 +907,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         LocalFree(argvW);
     }
     g_opt = padre::ParseArgs(argv);
+    g_cookieImportPath = FindCookieImportArg(g_opt);
 
     if (g_opt.help) {
         MessageBoxW(nullptr, padre::UsageText().c_str(), L"Padre Terminal - anahtarlar",
@@ -891,6 +925,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         }
         HWND existing = FindWindowW(kMainClass, nullptr);
         if (existing) {
+            if (!g_cookieImportPath.empty()) {
+                const std::wstring path = g_cookieImportPath.wstring();
+                COPYDATASTRUCT copyData{};
+                copyData.dwData = kCookieDropData;
+                copyData.cbData = static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t));
+                copyData.lpData = const_cast<wchar_t*>(path.c_str());
+                DWORD_PTR result = 0;
+                SendMessageTimeoutW(existing, WM_COPYDATA, 0,
+                                    reinterpret_cast<LPARAM>(&copyData),
+                                    SMTO_ABORTIFHUNG, 5000, &result);
+            }
             if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
         }
