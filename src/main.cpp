@@ -1,5 +1,5 @@
 // Padre Terminal - Win32 C++20 + WebView2 kabugu (2 cekirdek / 4 GB makine icin).
-// Telegram ile giris icindir; Google girisi icin edge-app\\PadreEdge.cmd kullanilir.
+// Telegram ve Google girisi icindir; Google varsayilan tarayicida acilir.
 // Saf mantik logic.h'de; sayfa script'i exe'nin yanindaki lite-main.js'tir.
 // Log: %LOCALAPPDATA%\\PadreTerminal\\log.txt
 
@@ -59,9 +59,6 @@ ComPtr<ICoreWebView2> g_mainWebView;
 std::vector<std::unique_ptr<PopupWindow>> g_popups;
 bool g_minimized = false;
 
-// Olay isleyicisi icinde modal pencere acilmaz (WebView2 yeniden giris kurali);
-// ana pencereye mesaj postalanir.
-constexpr UINT kMsgGoogle = WM_APP + 1;
 constexpr UINT kMsgBrowserGone = WM_APP + 2;
 constexpr UINT kMsgCrashLoop = WM_APP + 3;
 
@@ -305,7 +302,7 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                     if (!allowed) {
                         args->put_Cancel(TRUE);
                         if (padre::IsGoogleLoginUrl(url)) {
-                            PostMessageW(g_mainHwnd, kMsgGoogle, 0, 0);
+                            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                             if (isPopup) PostMessageW(ownerHwnd, WM_CLOSE, 0, 0);  // bos popup kalmasin
                         }
                     }
@@ -331,7 +328,7 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
 
                 if (!allowed && padre::IsGoogleLoginUrl(url)) {
                     args->put_Handled(TRUE);
-                    PostMessageW(g_mainHwnd, kMsgGoogle, 0, 0);
+                    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     return S_OK;
                 }
 
@@ -568,18 +565,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_SETFOCUS:
         if (g_mainController) g_mainController->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         return 0;
-    case kMsgGoogle: {
-        static bool showing = false;
-        if (!showing) {
-            showing = true;
-            MessageBoxW(hwnd,
-                L"Google girişi bu uygulamada desteklenmiyor.\n\n"
-                L"Google ile girmek için edge-app\\PadreEdge.cmd kullan; burada Telegram ile giriş yap.",
-                kAppTitle, MB_OK | MB_ICONINFORMATION);
-            showing = false;
-        }
-        return 0;
-    }
     case kMsgBrowserGone:
         MessageBoxW(hwnd, L"WebView2 süreci kapandı. Uygulama kapanacak; yeniden aç.",
                     kAppTitle, MB_OK | MB_ICONERROR);

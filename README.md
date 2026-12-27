@@ -6,11 +6,12 @@
 
 | Giriş yöntemin | Kullan |
 |---|---|
-| Google, Phantom, MetaMask | `edge-app\PadreEdge.cmd` (gerçek Edge, ayrı profil) |
+| Google | `PadreTerminal.exe` (Google girişini varsayılan tarayıcıda açar) |
+| Phantom, MetaMask | `edge-app\PadreEdge.cmd` (gerçek Edge, ayrı profil) |
 | Telegram | `PadreTerminal.exe` ya da MSI |
 
-Google gömülü tarayıcıdan girişi desteklemiyor, Phantom/MetaMask de tarayıcı eklentisi istiyor. Bu yüzden
-uygulama Telegram içindir. Phantom/MetaMask kullanacaksan PadreEdge profiline yalnızca resmî eklentiyi kur.
+Google girişini `PadreTerminal.exe` varsayılan tarayıcıda açar. Phantom/MetaMask tarayıcı eklentisi
+istediği için bunları `PadreEdge.cmd` profiline kur; yalnızca resmî eklentiyi kullan.
 
 ## GitHub Actions ile derleme
 
