@@ -48,8 +48,8 @@ int main() {
     CHECK(IsMainNavAllowed(L"https://a.example.com/", {L"example.com"}));
     CHECK(IsPopupUrlAllowed(L"https://auth.turnkey.com/"));
     CHECK(IsPopupUrlAllowed(L"about:blank#blocked"));
-    CHECK(!IsPopupUrlAllowed(L"https://accounts.google.com/"));
-    CHECK(!IsPopupUrlAllowed(L"https://x.firebaseapp.com/__/auth/handler"));
+    CHECK(IsPopupUrlAllowed(L"https://accounts.google.com/"));
+    CHECK(IsPopupUrlAllowed(L"https://x.firebaseapp.com/__/auth/handler"));
 
     CHECK(IsGoogleLoginUrl(L"https://accounts.google.com/o/oauth2/v2/auth?client_id=1"));
     CHECK(IsGoogleLoginUrl(L"https://x.firebaseapp.com/__/auth/handler"));

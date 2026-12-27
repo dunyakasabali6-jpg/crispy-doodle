@@ -1,5 +1,5 @@
 // Padre Terminal - Win32 C++20 + WebView2 kabugu (2 cekirdek / 4 GB makine icin).
-// Telegram ve Google girisi icindir; Google varsayilan tarayicida acilir.
+// Telegram ve Google girisi icindir; Google popup icinde tamamlanir.
 // Saf mantik logic.h'de; sayfa script'i exe'nin yanindaki lite-main.js'tir.
 // Log: %LOCALAPPDATA%\\PadreTerminal\\log.txt
 
@@ -301,10 +301,6 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                                  : padre::IsMainNavAllowed(url, g_opt.allowHosts));
                     if (!allowed) {
                         args->put_Cancel(TRUE);
-                        if (padre::IsGoogleLoginUrl(url)) {
-                            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                            if (isPopup) PostMessageW(ownerHwnd, WM_CLOSE, 0, 0);  // bos popup kalmasin
-                        }
                     }
                     Log(std::wstring(isPopup ? L"NAV(popup) " : L"NAV ") +
                         (allowed ? L"izinli   " : L"ENGELLI  ") + padre::RedactUrl(url));
@@ -325,12 +321,6 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                 const bool allowed = padre::IsPopupUrlAllowed(url, g_opt.allowHosts);
                 Log(std::wstring(L"POPUP istek: ") + padre::RedactUrl(url) +
                     (allowed ? L"  [izinli]" : L"  [engelli]") + (userInitiated ? L"  user" : L""));
-
-                if (!allowed && padre::IsGoogleLoginUrl(url)) {
-                    args->put_Handled(TRUE);
-                    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                    return S_OK;
-                }
 
                 if (allowed) {
                     SpawnPopupWindow(args);

@@ -124,19 +124,20 @@ inline bool IsMainNavAllowed(const std::wstring& uri, const std::vector<std::wst
     return ExtractHttpsHost(uri, host) && IsAppHost(host, extra);
 }
 
-inline bool IsPopupUrlAllowed(const std::wstring& uri, const std::vector<std::wstring>& extra = {}) {
-    if (StartsWith(ToLower(uri), L"about:blank")) return true;
-    std::wstring host;
-    return ExtractHttpsHost(uri, host) &&
-           (IsAppHost(host, extra) || HostMatchesSuffix(host, L"turnkey.com"));
-}
-
 // Google girisi: accounts.google.com ya da Firebase'in giris isleyicisi.
 inline bool IsGoogleLoginUrl(const std::wstring& uri) {
     std::wstring host;
     if (!ExtractHttpsHost(uri, host)) return false;
     if (host == L"accounts.google.com") return true;
     return HostMatchesSuffix(host, L"firebaseapp.com") && uri.find(L"/__/auth/") != std::wstring::npos;
+}
+
+inline bool IsPopupUrlAllowed(const std::wstring& uri, const std::vector<std::wstring>& extra = {}) {
+    if (StartsWith(ToLower(uri), L"about:blank")) return true;
+    std::wstring host;
+    return ExtractHttpsHost(uri, host) &&
+           (IsAppHost(host, extra) || HostMatchesSuffix(host, L"turnkey.com") ||
+            IsGoogleLoginUrl(uri));
 }
 
 // Telegram uygulamasini acan baglanti (Windows/WebView2 ayrica onay sorar).
