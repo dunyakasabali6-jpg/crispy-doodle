@@ -21,6 +21,31 @@ istediği için bunları `PadreEdge.cmd` profiline kur; yalnızca resmî eklenti
    MSI yalnızca uygulamayı (Telegram yolu) kurar.
 4. İndirdiğin zip'i **açmadan önce**: sağ tık → Özellikler → "Engellemeyi kaldır".
 
+## Cookie dosyası
+
+`PadreTerminal.exe` ile **aynı klasörde** `cookies.txt` veya `cookies.json` varsa uygulama açılışta bu
+cookie'leri WebView2 oturumuna ekler. `cookies.txt` Netscape biçimini, JSON ise aşağıdaki yapıyı kabul eder:
+
+```json
+{
+  "cookies": [
+    {
+      "domain": "trade.padre.gg",
+      "name": "terminal-signedIn",
+      "value": "1",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "session": false,
+      "expirationDate": 1829928438,
+      "sameSite": "lax"
+    }
+  ]
+}
+```
+
+Cookie değerleri loglara yazılmaz. Dosya bulunamazsa normal oturum açılır.
+
 ## Edge yolu
 
 - `edge-app\PadreEdge.cmd` dosyasını çalıştır. Masaüstü kısayolu: sağ tık → Daha fazla seçenek göster → Gönder → Masaüstü.

@@ -13,6 +13,7 @@ endif()
 
 add_executable(PadreTerminal WIN32
     src/main.cpp
+    src/cookie_import.h
     src/logic.h
     src/resource.h
     src/app.rc

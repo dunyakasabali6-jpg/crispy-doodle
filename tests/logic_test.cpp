@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/cookie_import.h"
 #include "../src/logic.h"
 
 using namespace padre;
@@ -62,6 +63,38 @@ int main() {
           L"https://accounts.google.com/o/auth?...");
     CHECK(RedactUrl(L"https://u:p@host.com/a#frag") == L"https://host.com/a?...");
     CHECK(RedactUrl(L"https://a.com/" + std::wstring(300, L'x')).size() <= 163);
+
+    std::vector<CookieRecord> importedCookies;
+    const std::string json =
+        R"({"cookies":[{"domain":"trade.padre.gg","name":"signed","value":"1",)"
+        R"("path":"/","secure":true,"httpOnly":false,"session":false,)"
+        R"("expirationDate":1829928438.64795,"sameSite":"lax"},)"
+        R"({"domain":".padre.gg","name":"cf","value":"abc","session":true,)"
+        R"("httpOnly":true,"secure":true,"sameSite":"no_restriction"}]})";
+    CHECK(ParseCookieImportJson(json, importedCookies));
+    CHECK(importedCookies.size() == 2);
+    CHECK(importedCookies[0].domain == "trade.padre.gg");
+    CHECK(importedCookies[0].name == "signed");
+    CHECK(importedCookies[0].value == "1");
+    CHECK(importedCookies[0].secure);
+    CHECK(!importedCookies[0].session);
+    CHECK(importedCookies[1].domain == ".padre.gg");
+    CHECK(importedCookies[1].httpOnly);
+    CHECK(importedCookies[1].session);
+
+    importedCookies.clear();
+    const std::string netscape =
+        "# Netscape HTTP Cookie File\n"
+        ".padre.gg\tTRUE\t/\tTRUE\t1829928438\tcf\tabc\n"
+        "#HttpOnly_trade.padre.gg\tFALSE\t/\tFALSE\t0\tsigned\t1\n";
+    CHECK(ParseNetscapeCookieText(netscape, importedCookies));
+    CHECK(importedCookies.size() == 2);
+    CHECK(importedCookies[0].domain == ".padre.gg");
+    CHECK(importedCookies[0].secure);
+    CHECK(!importedCookies[0].session);
+    CHECK(importedCookies[1].domain == "trade.padre.gg");
+    CHECK(importedCookies[1].httpOnly);
+    CHECK(importedCookies[1].session);
 
     Options o = Args({});
     CHECK(!o.safe && !o.devtools && !o.noEco && !o.explicitArgs);

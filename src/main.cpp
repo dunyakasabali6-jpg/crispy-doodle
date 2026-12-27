@@ -13,6 +13,7 @@
 #include <WebView2EnvironmentOptions.h>
 
 #include "logic.h"
+#include "cookie_import.h"
 #include "resource.h"
 
 #include <algorithm>
@@ -134,6 +135,28 @@ std::wstring ReadTextFileUtf8(const std::wstring& path) {
     return out;
 }
 
+std::string WideToUtf8(const std::wstring& text) {
+    if (text.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& text) {
+    if (text.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(),
+                                      static_cast<int>(text.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(),
+                        static_cast<int>(text.size()), out.data(), n);
+    return out;
+}
+
 std::wstring GetAppDataDir() {
     PWSTR localAppData = nullptr;
     std::wstring base = L".";
@@ -154,6 +177,114 @@ std::wstring GetExeDir() {
     std::wstring path(exePath);
     size_t pos = path.find_last_of(L"\\/");
     return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
+}
+
+std::filesystem::path FindCookieImportFile() {
+    const std::filesystem::path dir(GetExeDir());
+    const std::filesystem::path preferred[] = {
+        dir / L"cookies.txt",
+        dir / L"cookies.json",
+    };
+    for (const auto& path : preferred) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec)) return path;
+    }
+
+    std::vector<std::filesystem::path> jsonFiles;
+    std::error_code dirEc;
+    for (std::filesystem::directory_iterator it(dir, dirEc), end;
+         !dirEc && it != end; it.increment(dirEc)) {
+        std::error_code itemEc;
+        if (!it->is_regular_file(itemEc)) continue;
+        const std::wstring extension = padre::ToLower(it->path().extension().wstring());
+        if (extension == L".json") jsonFiles.push_back(it->path());
+    }
+    std::sort(jsonFiles.begin(), jsonFiles.end());
+    return jsonFiles.empty() ? std::filesystem::path() : jsonFiles.front();
+}
+
+COREWEBVIEW2_COOKIE_SAME_SITE_KIND CookieSameSite(const std::string& sameSite) {
+    if (sameSite == "none" || sameSite == "no_restriction") {
+        return COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE;
+    }
+    if (sameSite == "strict") return COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT;
+    return COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+}
+
+void ImportCookiesFromExeDir(ICoreWebView2* webview) {
+    const std::filesystem::path cookiePath = FindCookieImportFile();
+    if (cookiePath.empty()) return;
+
+    const std::wstring text = ReadTextFileUtf8(cookiePath.wstring());
+    std::vector<padre::CookieRecord> cookies;
+    if (text.empty() || !padre::ParseCookieImportText(WideToUtf8(text), cookies)) {
+        Log(L"COOKIE: dosya okunamadı veya biçim geçersiz: " + cookiePath.wstring());
+        MessageBoxW(g_mainHwnd,
+            L"Cookie dosyası okunamadı veya biçimi geçersiz.\n\n"
+            L"cookies.txt veya JSON içindeki cookies dizisini kontrol et.",
+            kAppTitle, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (cookies.empty()) {
+        Log(L"COOKIE: dosyada cookie bulunamadı: " + cookiePath.wstring());
+        MessageBoxW(g_mainHwnd, L"Cookie dosyasında kullanılabilir cookie bulunamadı.",
+                    kAppTitle, MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    ComPtr<ICoreWebView2_2> webview2;
+    ComPtr<ICoreWebView2CookieManager> manager;
+    if (FAILED(webview->QueryInterface(IID_PPV_ARGS(&webview2))) || !webview2 ||
+        FAILED(webview2->get_CookieManager(&manager)) || !manager) {
+        Log(L"COOKIE: CookieManager alınamadı");
+        MessageBoxW(g_mainHwnd, L"WebView2 cookie yöneticisi alınamadı.",
+                    kAppTitle, MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    int imported = 0;
+    int failed = 0;
+    for (const auto& record : cookies) {
+        const std::wstring name = Utf8ToWide(record.name);
+        const std::wstring value = Utf8ToWide(record.value);
+        const std::wstring domain = Utf8ToWide(record.domain);
+        const std::wstring path = Utf8ToWide(record.path);
+        if (domain.empty() || name.empty() || path.empty()) {
+            ++failed;
+            continue;
+        }
+
+        ComPtr<ICoreWebView2Cookie> cookie;
+        if (FAILED(manager->CreateCookie(name.c_str(), value.c_str(), domain.c_str(),
+                                         path.c_str(), &cookie)) || !cookie) {
+            ++failed;
+            continue;
+        }
+
+        HRESULT cookieHr = cookie->put_IsHttpOnly(record.httpOnly ? TRUE : FALSE);
+        cookieHr = FAILED(cookieHr) ? cookieHr :
+                   cookie->put_IsSecure(record.secure ? TRUE : FALSE);
+        if (!record.session && record.expirationDate > 0.0 && SUCCEEDED(cookieHr)) {
+            cookieHr = cookie->put_Expires(record.expirationDate);
+        }
+        if (SUCCEEDED(cookieHr)) {
+            cookieHr = cookie->put_SameSite(CookieSameSite(record.sameSite));
+        }
+        if (FAILED(cookieHr)) {
+            ++failed;
+            continue;
+        }
+
+        if (FAILED(manager->AddOrUpdateCookie(cookie.Get()))) ++failed;
+        else ++imported;
+    }
+
+    Log(L"COOKIE: " + std::to_wstring(imported) + L" eklendi, " +
+        std::to_wstring(failed) + L" başarısız");
+    if (imported == 0) {
+        MessageBoxW(g_mainHwnd, L"Cookie dosyasındaki cookie'ler WebView2'ye eklenemedi.",
+                    kAppTitle, MB_OK | MB_ICONWARNING);
+    }
 }
 
 // Sayfa script'i: exe'nin yanindaki lite-main.js (bir kez okunur). --safe: bos.
@@ -692,6 +823,7 @@ HRESULT OnControllerCreated(HRESULT ctrlHr, ICoreWebView2Controller* ctrl) {
 
     if (!g_mainWebView) return S_OK;
 
+    ImportCookiesFromExeDir(g_mainWebView.Get());
     ApplyLockedSettings(g_mainWebView.Get(), g_opt.devtools);
 
     AttachSecurityAndPerfHandlers(g_mainWebView.Get(), false, g_mainHwnd);
