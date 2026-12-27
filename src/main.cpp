@@ -70,6 +70,7 @@ using padre::ToLower;
 
 padre::Options g_opt;
 std::filesystem::path g_cookieImportPath;
+std::wstring g_localStorageScript;
 std::wstring g_baseTitle = kAppTitle;
 double g_savedZoom = 0.0;  // 0 = kayit yok
 
@@ -159,6 +160,47 @@ std::wstring Utf8ToWide(const std::string& text) {
     return out;
 }
 
+std::string JsonEscapeString(const std::string& text) {
+    std::string out = "\"";
+    for (const unsigned char ch : text) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    char hex[7]{};
+                    snprintf(hex, sizeof(hex), "\\u%04X", static_cast<unsigned int>(ch));
+                    out += hex;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::wstring BuildLocalStorageScript(
+    const std::vector<padre::LocalStorageRecord>& entries) {
+    if (entries.empty()) return {};
+
+    std::string script =
+        "(function(){"
+        "if(location.hostname!==\"trade.padre.gg\"&&"
+        "!location.hostname.endsWith(\".padre.gg\"))return;"
+        "const entries={";
+    for (const auto& entry : entries) {
+        script += JsonEscapeString(entry.key) + ":" + JsonEscapeString(entry.value) + ",";
+    }
+    script += "};for(const key in entries)localStorage.setItem(key,entries[key]);})();";
+    return Utf8ToWide(script);
+}
+
 std::wstring GetAppDataDir() {
     PWSTR localAppData = nullptr;
     std::wstring base = L".";
@@ -225,10 +267,14 @@ COREWEBVIEW2_COOKIE_SAME_SITE_KIND CookieSameSite(const std::string& sameSite) {
 }
 
 void ImportCookiesFromPath(ICoreWebView2* webview,
-                           const std::filesystem::path& cookiePath) {
+                           const std::filesystem::path& cookiePath,
+                           bool executeNow = false) {
+    g_localStorageScript.clear();
     const std::wstring text = ReadTextFileUtf8(cookiePath.wstring());
     std::vector<padre::CookieRecord> cookies;
-    if (text.empty() || !padre::ParseCookieImportText(WideToUtf8(text), cookies)) {
+    std::vector<padre::LocalStorageRecord> localStorage;
+    if (text.empty() ||
+        !padre::ParseCookieImportText(WideToUtf8(text), cookies, &localStorage)) {
         Log(L"COOKIE: dosya okunamadı veya biçim geçersiz: " + cookiePath.wstring());
         MessageBoxW(g_mainHwnd,
             L"Cookie dosyası okunamadı veya biçimi geçersiz.\n\n"
@@ -236,65 +282,80 @@ void ImportCookiesFromPath(ICoreWebView2* webview,
             kAppTitle, MB_OK | MB_ICONWARNING);
         return;
     }
-    if (cookies.empty()) {
+    g_localStorageScript = BuildLocalStorageScript(localStorage);
+    if (cookies.empty() && localStorage.empty()) {
         Log(L"COOKIE: dosyada cookie bulunamadı: " + cookiePath.wstring());
         MessageBoxW(g_mainHwnd, L"Cookie dosyasında kullanılabilir cookie bulunamadı.",
                     kAppTitle, MB_OK | MB_ICONWARNING);
         return;
     }
 
-    ComPtr<ICoreWebView2_2> webview2;
-    ComPtr<ICoreWebView2CookieManager> manager;
-    if (FAILED(webview->QueryInterface(IID_PPV_ARGS(&webview2))) || !webview2 ||
-        FAILED(webview2->get_CookieManager(&manager)) || !manager) {
-        Log(L"COOKIE: CookieManager alınamadı");
-        MessageBoxW(g_mainHwnd, L"WebView2 cookie yöneticisi alınamadı.",
-                    kAppTitle, MB_OK | MB_ICONWARNING);
-        return;
+    if (!cookies.empty()) {
+        ComPtr<ICoreWebView2_2> webview2;
+        ComPtr<ICoreWebView2CookieManager> manager;
+        if (FAILED(webview->QueryInterface(IID_PPV_ARGS(&webview2))) || !webview2 ||
+            FAILED(webview2->get_CookieManager(&manager)) || !manager) {
+            Log(L"COOKIE: CookieManager alınamadı");
+            MessageBoxW(g_mainHwnd, L"WebView2 cookie yöneticisi alınamadı.",
+                        kAppTitle, MB_OK | MB_ICONWARNING);
+        } else {
+            int imported = 0;
+            int failed = 0;
+            for (const auto& record : cookies) {
+                const std::wstring name = Utf8ToWide(record.name);
+                const std::wstring value = Utf8ToWide(record.value);
+                const std::wstring domain = Utf8ToWide(record.domain);
+                const std::wstring path = Utf8ToWide(record.path);
+                if (domain.empty() || name.empty() || path.empty()) {
+                    ++failed;
+                    continue;
+                }
+
+                ComPtr<ICoreWebView2Cookie> cookie;
+                if (FAILED(manager->CreateCookie(name.c_str(), value.c_str(), domain.c_str(),
+                                                 path.c_str(), &cookie)) || !cookie) {
+                    ++failed;
+                    continue;
+                }
+
+                HRESULT cookieHr = cookie->put_IsHttpOnly(record.httpOnly ? TRUE : FALSE);
+                cookieHr = FAILED(cookieHr) ? cookieHr :
+                           cookie->put_IsSecure(record.secure ? TRUE : FALSE);
+                if (!record.session && record.expirationDate > 0.0 && SUCCEEDED(cookieHr)) {
+                    cookieHr = cookie->put_Expires(record.expirationDate);
+                }
+                if (SUCCEEDED(cookieHr)) {
+                    cookieHr = cookie->put_SameSite(CookieSameSite(record.sameSite));
+                }
+                if (FAILED(cookieHr)) {
+                    ++failed;
+                    continue;
+                }
+
+                if (FAILED(manager->AddOrUpdateCookie(cookie.Get()))) ++failed;
+                else ++imported;
+            }
+
+            Log(L"COOKIE: " + std::to_wstring(imported) + L" eklendi, " +
+                std::to_wstring(failed) + L" başarısız");
+            if (imported == 0) {
+                MessageBoxW(g_mainHwnd,
+                            L"Cookie dosyasındaki cookie'ler WebView2'ye eklenemedi.",
+                            kAppTitle, MB_OK | MB_ICONWARNING);
+            }
+        }
     }
 
-    int imported = 0;
-    int failed = 0;
-    for (const auto& record : cookies) {
-        const std::wstring name = Utf8ToWide(record.name);
-        const std::wstring value = Utf8ToWide(record.value);
-        const std::wstring domain = Utf8ToWide(record.domain);
-        const std::wstring path = Utf8ToWide(record.path);
-        if (domain.empty() || name.empty() || path.empty()) {
-            ++failed;
-            continue;
-        }
-
-        ComPtr<ICoreWebView2Cookie> cookie;
-        if (FAILED(manager->CreateCookie(name.c_str(), value.c_str(), domain.c_str(),
-                                         path.c_str(), &cookie)) || !cookie) {
-            ++failed;
-            continue;
-        }
-
-        HRESULT cookieHr = cookie->put_IsHttpOnly(record.httpOnly ? TRUE : FALSE);
-        cookieHr = FAILED(cookieHr) ? cookieHr :
-                   cookie->put_IsSecure(record.secure ? TRUE : FALSE);
-        if (!record.session && record.expirationDate > 0.0 && SUCCEEDED(cookieHr)) {
-            cookieHr = cookie->put_Expires(record.expirationDate);
-        }
-        if (SUCCEEDED(cookieHr)) {
-            cookieHr = cookie->put_SameSite(CookieSameSite(record.sameSite));
-        }
-        if (FAILED(cookieHr)) {
-            ++failed;
-            continue;
-        }
-
-        if (FAILED(manager->AddOrUpdateCookie(cookie.Get()))) ++failed;
-        else ++imported;
-    }
-
-    Log(L"COOKIE: " + std::to_wstring(imported) + L" eklendi, " +
-        std::to_wstring(failed) + L" başarısız");
-    if (imported == 0) {
-        MessageBoxW(g_mainHwnd, L"Cookie dosyasındaki cookie'ler WebView2'ye eklenemedi.",
-                    kAppTitle, MB_OK | MB_ICONWARNING);
+    if (executeNow && !g_localStorageScript.empty()) {
+        const std::wstring script = g_localStorageScript + L"location.reload();";
+        webview->ExecuteScript(
+            script.c_str(),
+            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [](HRESULT hr, PCWSTR) -> HRESULT {
+                    if (FAILED(hr)) Log(L"LOCAL_STORAGE: uygulama geçersiz hr=0x" +
+                                        Hex(static_cast<unsigned long>(hr)));
+                    return S_OK;
+                }).Get());
     }
 }
 
@@ -712,7 +773,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         const size_t chars = copyData->cbData / sizeof(wchar_t);
         const size_t length = (chars > 0 && rawPath[chars - 1] == L'\0') ? chars - 1 : chars;
         g_cookieImportPath = std::wstring(rawPath, length);
-        if (g_mainWebView) ImportCookiesFromPath(g_mainWebView.Get(), g_cookieImportPath);
+        if (g_mainWebView) {
+            ImportCookiesFromPath(g_mainWebView.Get(), g_cookieImportPath, true);
+        }
         return TRUE;
     }
     case kMsgBrowserGone:
@@ -784,15 +847,22 @@ void StartNavigation() {
 // Script kaydi BITINCE Navigate edilir; boylece ilk yuklemede de devrededir.
 void InjectThenNavigate() {
     const std::wstring& script = GetInjectedScript();
-    if (!script.empty() && SUCCEEDED(g_mainWebView->AddScriptToExecuteOnDocumentCreated(
-            script.c_str(),
+    const std::wstring startupScript = g_localStorageScript + script;
+    const HRESULT addHr = startupScript.empty() ? S_FALSE :
+        g_mainWebView->AddScriptToExecuteOnDocumentCreated(
+            startupScript.c_str(),
             Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
-                [](HRESULT, PCWSTR) -> HRESULT {
+                [](HRESULT hr, PCWSTR) -> HRESULT {
+                    if (FAILED(hr)) Log(L"STARTUP_SCRIPT: kayıt başarısız hr=0x" +
+                                        Hex(static_cast<unsigned long>(hr)));
                     StartNavigation();
                     return S_OK;
-                }).Get()))) {
+                }).Get());
+    if (!startupScript.empty() && SUCCEEDED(addHr)) {
         return;
     }
+    if (FAILED(addHr)) Log(L"STARTUP_SCRIPT: kayıt çağrısı başarısız hr=0x" +
+                           Hex(static_cast<unsigned long>(addHr)));
     StartNavigation();
 }
 

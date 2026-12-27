@@ -65,13 +65,15 @@ int main() {
     CHECK(RedactUrl(L"https://a.com/" + std::wstring(300, L'x')).size() <= 163);
 
     std::vector<CookieRecord> importedCookies;
+    std::vector<LocalStorageRecord> importedLocalStorage;
     const std::string json =
         R"({"cookies":[{"domain":"trade.padre.gg","name":"signed","value":"1",)"
         R"("path":"/","secure":true,"httpOnly":false,"session":false,)"
         R"("expirationDate":1829928438.64795,"sameSite":"lax"},)"
         R"({"domain":".padre.gg","name":"cf","value":"abc","session":true,)"
-        R"("httpOnly":true,"secure":true,"sameSite":"no_restriction"}]})";
-    CHECK(ParseCookieImportJson(json, importedCookies));
+        R"("httpOnly":true,"secure":true,"sameSite":"no_restriction"}],)"
+        R"("localStorage":{"firebase:authUser:test":"{\"refreshToken\":\"r\"}"}})";
+    CHECK(ParseCookieImportJson(json, importedCookies, &importedLocalStorage));
     CHECK(importedCookies.size() == 2);
     CHECK(importedCookies[0].domain == "trade.padre.gg");
     CHECK(importedCookies[0].name == "signed");
@@ -81,6 +83,18 @@ int main() {
     CHECK(importedCookies[1].domain == ".padre.gg");
     CHECK(importedCookies[1].httpOnly);
     CHECK(importedCookies[1].session);
+    CHECK(importedLocalStorage.size() == 1);
+    CHECK(importedLocalStorage[0].key == "firebase:authUser:test");
+    CHECK(importedLocalStorage[0].value == "{\"refreshToken\":\"r\"}");
+
+    importedCookies.clear();
+    importedLocalStorage.clear();
+    const std::string localStorageOnly =
+        R"({"localStorage":{"firebase:authUser:test":"{\"refreshToken\":\"r\"}"}})";
+    CHECK(ParseCookieImportJson(localStorageOnly, importedCookies,
+                                &importedLocalStorage));
+    CHECK(importedCookies.empty());
+    CHECK(importedLocalStorage.size() == 1);
 
     importedCookies.clear();
     const std::string netscape =

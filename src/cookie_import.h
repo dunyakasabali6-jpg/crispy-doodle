@@ -21,19 +21,27 @@ struct CookieRecord {
     bool session = true;
 };
 
+struct LocalStorageRecord {
+    std::string key;
+    std::string value;
+};
+
 class CookieJsonParser {
 public:
     explicit CookieJsonParser(const std::string& text) : text_(text) {}
 
-    bool Parse(std::vector<CookieRecord>& cookies) {
+    bool Parse(std::vector<CookieRecord>& cookies,
+               std::vector<LocalStorageRecord>* localStorage = nullptr) {
+        localStorage_ = localStorage;
         SkipWhitespace();
         if (!Expect('{')) return false;
 
         bool foundCookies = false;
+        bool foundLocalStorage = false;
         while (!End()) {
             if (Peek() == '}') {
                 ++pos_;
-                return foundCookies;
+                return foundCookies || foundLocalStorage;
             }
 
             std::string key;
@@ -41,6 +49,9 @@ public:
             if (key == "cookies") {
                 foundCookies = true;
                 if (!ParseCookieArray(cookies)) return false;
+            } else if (key == "localStorage" && localStorage_) {
+                foundLocalStorage = true;
+                if (!ParseLocalStorageObject(*localStorage_)) return false;
             } else if (!SkipValue()) {
                 return false;
             }
@@ -52,7 +63,7 @@ public:
             }
             if (Peek() == '}') {
                 ++pos_;
-                return foundCookies;
+                return foundCookies || foundLocalStorage;
             }
             return false;
         }
@@ -62,6 +73,7 @@ public:
 private:
     const std::string& text_;
     size_t pos_ = 0;
+    std::vector<LocalStorageRecord>* localStorage_ = nullptr;
 
     bool End() const { return pos_ >= text_.size(); }
     char Peek() const { return End() ? '\0' : text_[pos_]; }
@@ -273,6 +285,37 @@ private:
             }
             return false;
         }
+
+        return false;
+    }
+
+    bool ParseLocalStorageObject(std::vector<LocalStorageRecord>& localStorage) {
+        if (!Expect('{')) return false;
+        while (!End()) {
+            SkipWhitespace();
+            if (Peek() == '}') {
+                ++pos_;
+                return true;
+            }
+
+            LocalStorageRecord record;
+            if (!ParseString(record.key) || !Expect(':') ||
+                !ParseString(record.value)) {
+                return false;
+            }
+            localStorage.push_back(record);
+
+            SkipWhitespace();
+            if (Peek() == ',') {
+                ++pos_;
+                continue;
+            }
+            if (Peek() == '}') {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
         return false;
     }
 
@@ -339,10 +382,12 @@ private:
 };
 
 inline bool ParseCookieImportJson(const std::string& text,
-                                  std::vector<CookieRecord>& cookies) {
+                                  std::vector<CookieRecord>& cookies,
+                                  std::vector<LocalStorageRecord>* localStorage = nullptr) {
     cookies.clear();
+    if (localStorage) localStorage->clear();
     CookieJsonParser parser(text);
-    return parser.Parse(cookies);
+    return parser.Parse(cookies, localStorage);
 }
 
 inline bool ParseNetscapeCookieText(const std::string& text,
@@ -396,12 +441,17 @@ inline bool ParseNetscapeCookieText(const std::string& text,
 }
 
 inline bool ParseCookieImportText(const std::string& text,
-                                  std::vector<CookieRecord>& cookies) {
+                                  std::vector<CookieRecord>& cookies,
+                                  std::vector<LocalStorageRecord>* localStorage = nullptr) {
     std::vector<CookieRecord> jsonCookies;
-    if (ParseCookieImportJson(text, jsonCookies)) {
+    std::vector<LocalStorageRecord> jsonLocalStorage;
+    if (ParseCookieImportJson(text, jsonCookies,
+                              localStorage ? &jsonLocalStorage : nullptr)) {
         cookies = std::move(jsonCookies);
+        if (localStorage) *localStorage = std::move(jsonLocalStorage);
         return true;
     }
+    if (localStorage) localStorage->clear();
     return ParseNetscapeCookieText(text, cookies);
 }
 

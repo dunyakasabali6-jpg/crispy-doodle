@@ -49,6 +49,10 @@ bırakın**. Uygulama dosya yolunu kullanır ve cookie'leri WebView2 profilinde 
 
 Cookie değerleri loglara yazılmaz. Dosya bulunamazsa normal oturum açılır.
 
+JSON dosyasındaki `localStorage` nesnesi de uygulama içindeki `trade.padre.gg` origin'ine
+uygulama script'leri çalışmadan önce yazılır. Böylece Firebase SDK, kaydedilmiş `firebase:authUser`
+bilgisindeki refresh token'ı kullanarak access token'ı yenileyebilir.
+
 ## Edge yolu
 
 - `edge-app\PadreEdge.cmd` dosyasını çalıştır. Masaüstü kısayolu: sağ tık → Daha fazla seçenek göster → Gönder → Masaüstü.
