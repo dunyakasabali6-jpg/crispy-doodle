@@ -1,0 +1,12 @@
+# Build outputs and downloaded dependencies
+build/
+dist/
+deps/
+.vs/
+out/
+wv2.zip
+*.log
+
+# Old session dumps must never reach the repo
+seed-session.json
+session_dump.py

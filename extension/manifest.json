@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Padre Lite (yerel)",
+  "version": "1.0.0",
+  "description": "trade.padre.gg icin yerel performans yamalari ve telemetri susturma. Izin yok, uzak kod yok.",
+  "minimum_chrome_version": "111",
+  "content_scripts": [
+    {
+      "matches": ["https://trade.padre.gg/*", "https://terminal.pump.fun/*"],
+      "js": ["lite-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}

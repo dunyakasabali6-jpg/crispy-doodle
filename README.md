@@ -1,1 +1,64 @@
-# crispy-doodle
+# Padre Terminal 1.2
+
+`trade.padre.gg` için 2 çekirdek / 4 GB'lık makinelere göre ayarlanmış hafif kurulum.
+
+## Hangisini kullanacaksın?
+
+| Giriş yöntemin | Kullan |
+|---|---|
+| Google, Phantom, MetaMask | `edge-app\PadreEdge.cmd` (gerçek Edge, ayrı profil) |
+| Telegram | `PadreTerminal.exe` ya da MSI |
+
+Google gömülü tarayıcıdan girişi desteklemiyor, Phantom/MetaMask de tarayıcı eklentisi istiyor. Bu yüzden
+uygulama Telegram içindir. Phantom/MetaMask kullanacaksan PadreEdge profiline yalnızca resmî eklentiyi kur.
+
+## GitHub Actions ile derleme
+
+1. Bu klasörün **içindekileri** (`.github` dahil) private bir reponun köküne, `main` dalına yükle.
+2. Actions → **Build Padre Terminal (Windows x64)** → Run workflow (`main`'e her push'ta da çalışır).
+3. `PadreTerminal-Windows-x64` artifact'ını indir: `PadreTerminal-portable\` klasörü ve `PadreTerminal-x64.msi`.
+   MSI yalnızca uygulamayı (Telegram yolu) kurar.
+4. İndirdiğin zip'i **açmadan önce**: sağ tık → Özellikler → "Engellemeyi kaldır".
+
+## Edge yolu
+
+- `edge-app\PadreEdge.cmd` dosyasını çalıştır. Masaüstü kısayolu: sağ tık → Daha fazla seçenek göster → Gönder → Masaüstü.
+- Takılma/yavaşlık olursa: Padre pencerelerini kapat, `PadreEdge.cmd eco` ile aç.
+- İsteğe bağlı performans eklentisi (bir kere): `PadreEdge-EXTENSIONS.cmd` → Geliştirici modu →
+  "Paketlenmemiş öğe yükle" → `extension\` klasörü. Bu klasörü sonradan taşıma ya da silme.
+
+## Uygulama anahtarları (`PadreTerminal.exe`)
+
+| Anahtar | Ne zaman |
+|---|---|
+| `--safe` | Sorun ayıklama: bayrak, sayfa yaması ve istek engelleme yok |
+| `--no-eco` | Takılma/yavaşlık olursa (EcoQoS kısıtlaması kapalı) |
+| `--devtools` | F12 açık |
+| `--allow-host=a.com,b.com` | Giriş penceresi engellenirse (engellenen adres log'da yazar) |
+| `--extra-args=--js-flags=--max-old-space-size=512` | Sayfa sürekli çökerse |
+
+Log: `%LOCALAPPDATA%\PadreTerminal\log.txt`
+
+## Smart App Control
+
+`PadreTerminal.exe` ve MSI imzasız: SAC "zorlama" modundaysa engellenir. O durumda Edge yolunu kullan.
+`.cmd` de engellenirse kısayolu elle oluştur (Masaüstü → Yeni → Kısayol); `KULLANICI` yerine kendi Windows
+kullanıcı adını yaz:
+
+```
+"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --user-data-dir="C:\Users\KULLANICI\AppData\Local\PadreEdge" --app=https://trade.padre.gg/ --js-flags=--max-old-space-size=384 --disable-background-networking --no-first-run
+```
+
+## Bir kez kontrol et
+
+Telemetri istekleri (`frontend-logs`, `token-interactions/hover`) sahte 204 ile susturuluyor. F12 → Konsol'da
+yeni bir hata ya da eksik token önizlemesi görürsen, uygulamada `--safe` ile, Edge'de eklentiyi kapatıp karşılaştır.
+
+## Eski test kitinden kalanlar
+
+- `seed-session.json` dosyan varsa (`%LOCALAPPDATA%\PadreTerminal\` ya da exe'nin yanı) **elle sil**:
+  uygulama artık onu okumuyor ve silmiyor; içinde düz metin oturum verisi var.
+- `%LOCALAPPDATA%\PadreTerminal\EBWebView-googletest`, `...\EBWebView-seed` ve `%LOCALAPPDATA%\PadreEdgeClean`
+  klasörleri silinebilir.
+
+WebView2 Runtime, Edge ve ekran kartı sürücüsü güncel kalsın; donanım hızlandırma açık olsun.

@@ -1,0 +1,79 @@
+name: Build Padre Terminal (Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Unit tests - page script (Node)
+        run: node tests/lite-main.test.js
+
+      - name: Download Microsoft.Web.WebView2 SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.3650.58" -OutFile wv2.zip
+          Expand-Archive -Path wv2.zip -DestinationPath deps/webview2 -Force
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build (C++20, static /MT)
+        run: cmake --build build --config Release --parallel --target PadreTerminal logic_test
+
+      - name: Unit tests - C++
+        run: build\Release\logic_test.exe
+
+      - name: Stage portable folder
+        shell: pwsh
+        run: |
+          $d = 'dist\PadreTerminal-portable'
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Copy-Item -Path build\Release\PadreTerminal.exe, extension\lite-main.js, README.md -Destination $d
+          Copy-Item -Path extension, edge-app -Destination $d -Recurse
+
+      - name: Build MSI (WiX 5.0.2)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix build wix\Package.wxs -arch x64 -d Version=1.2.${{ github.run_number }} -o dist\PadreTerminal-x64.msi
+          Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: PadreTerminal-Windows-x64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish executable to GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v1.2.${{ github.run_number }}"
+          $asset = "dist\PadreTerminal-portable\PadreTerminal.exe"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $asset --clobber
+          } else {
+            gh release create $tag $asset `
+              --title "Padre Terminal v1.2.${{ github.run_number }}" `
+              --notes "Automated Windows x64 build from ${{ github.sha }}." `
+              --target "${{ github.sha }}"
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
