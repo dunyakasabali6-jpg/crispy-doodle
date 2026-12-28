@@ -28,7 +28,7 @@ if(WIN32)
     endif()
     target_link_libraries(PadreTerminal PRIVATE
         "${WV2_DIR}/x64/WebView2LoaderStatic.lib"
-        version advapi32 ole32 oleaut32 shlwapi dwmapi shell32 user32 gdi32 psapi
+        version advapi32 ole32 oleaut32 shlwapi dwmapi shell32 user32 gdi32 psapi comctl32
     )
     add_custom_command(TARGET PadreTerminal POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

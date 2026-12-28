@@ -53,7 +53,9 @@ The script downloads the pinned WebView2 SDK NuGet package, configures CMake, bu
 Press `Ctrl+Shift+Up` in the main application window to open the control panel. It
 shows the current mode and lets you change all supported startup flags. Choosing
 **Uygula ve yeniden baslat** closes the current process and starts a new one with the
-selected options.
+selected options. Hover over a feature for a short description. With `--profile`
+enabled, the panel also refreshes duration/route, FPS/jank, WebSocket, HTTP,
+LoAF/LT and DOM churn statistics.
 
 ## Output and privacy
 
