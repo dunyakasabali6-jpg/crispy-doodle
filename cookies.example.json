@@ -1,0 +1,15 @@
+{
+  "cookies": [
+    {
+      "domain": "trade.padre.gg",
+      "name": "example_cookie_name",
+      "value": "REPLACE_ME",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "session": true,
+      "sameSite": "lax"
+    }
+  ],
+  "localStorage": {}
+}

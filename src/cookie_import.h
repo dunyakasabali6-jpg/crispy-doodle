@@ -1,24 +1,28 @@
+// cookie_import.h - Netscape cookies.txt + JSON cookie/localStorage importer.
+// Sensitive values are parsed in memory and are never logged by this module.
 #pragma once
 
-#include <charconv>
+#include <algorithm>
 #include <cctype>
-#include <cstdint>
-#include <sstream>
+#include <cmath>
+#include <cstdlib>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace padre {
 
 struct CookieRecord {
-    std::string domain;
     std::string name;
     std::string value;
+    std::string domain;
     std::string path = "/";
-    std::string sameSite = "lax";
-    double expirationDate = 0.0;
     bool secure = false;
     bool httpOnly = false;
     bool session = true;
+    double expirationDate = 0.0;
+    std::string sameSite = "lax";
 };
 
 struct LocalStorageRecord {
@@ -26,86 +30,86 @@ struct LocalStorageRecord {
     std::string value;
 };
 
-class CookieJsonParser {
+namespace cookie_detail {
+
+struct JsonValue {
+    enum class Type { Null, Boolean, Number, String, Array, Object } type = Type::Null;
+    bool boolean = false;
+    double number = 0.0;
+    std::string string;
+    std::vector<JsonValue> array;
+    std::map<std::string, JsonValue> object;
+};
+
+inline void AppendUtf8(std::string& out, unsigned int cp) {
+    if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+    else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+class JsonParser {
 public:
-    explicit CookieJsonParser(const std::string& text) : text_(text) {}
+    explicit JsonParser(const std::string& input) : input_(input) {}
 
-    bool Parse(std::vector<CookieRecord>& cookies,
-               std::vector<LocalStorageRecord>* localStorage = nullptr) {
-        localStorage_ = localStorage;
-        SkipWhitespace();
-        if (!Expect('{')) return false;
-
-        bool foundCookies = false;
-        bool foundLocalStorage = false;
-        while (!End()) {
-            if (Peek() == '}') {
-                ++pos_;
-                return foundCookies || foundLocalStorage;
-            }
-
-            std::string key;
-            if (!ParseString(key) || !Expect(':')) return false;
-            if (key == "cookies") {
-                foundCookies = true;
-                if (!ParseCookieArray(cookies)) return false;
-            } else if (key == "localStorage" && localStorage_) {
-                foundLocalStorage = true;
-                if (!ParseLocalStorageObject(*localStorage_)) return false;
-            } else if (!SkipValue()) {
-                return false;
-            }
-
-            SkipWhitespace();
-            if (Peek() == ',') {
-                ++pos_;
-                continue;
-            }
-            if (Peek() == '}') {
-                ++pos_;
-                return foundCookies || foundLocalStorage;
-            }
-            return false;
-        }
-        return false;
+    bool Parse(JsonValue& value) {
+        SkipWs();
+        if (!ParseValue(value, 0)) return false;
+        SkipWs();
+        return pos_ == input_.size();
     }
 
 private:
-    const std::string& text_;
+    const std::string& input_;
     size_t pos_ = 0;
-    std::vector<LocalStorageRecord>* localStorage_ = nullptr;
 
-    bool End() const { return pos_ >= text_.size(); }
-    char Peek() const { return End() ? '\0' : text_[pos_]; }
-
-    void SkipWhitespace() {
-        while (!End() && std::isspace(static_cast<unsigned char>(Peek()))) ++pos_;
+    void SkipWs() {
+        while (pos_ < input_.size() &&
+               (input_[pos_] == ' ' || input_[pos_] == '\t' ||
+                input_[pos_] == '\r' || input_[pos_] == '\n')) ++pos_;
     }
 
-    bool Expect(char ch) {
-        SkipWhitespace();
-        if (Peek() != ch) return false;
+    bool Consume(char c) {
+        if (pos_ >= input_.size() || input_[pos_] != c) return false;
         ++pos_;
         return true;
     }
 
+    bool ParseHex4(unsigned int& value) {
+        if (pos_ + 4 > input_.size()) return false;
+        value = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = input_[pos_++];
+            value <<= 4;
+            if (c >= '0' && c <= '9') value |= static_cast<unsigned int>(c - '0');
+            else if (c >= 'a' && c <= 'f') value |= static_cast<unsigned int>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') value |= static_cast<unsigned int>(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
     bool ParseString(std::string& out) {
-        SkipWhitespace();
-        if (Peek() != '"') return false;
-        ++pos_;
-
-        while (!End()) {
-            const unsigned char ch = static_cast<unsigned char>(text_[pos_++]);
-            if (ch == '"') return true;
-            if (ch < 0x20) return false;
-            if (ch != '\\') {
-                out.push_back(static_cast<char>(ch));
-                continue;
-            }
-            if (End()) return false;
-
-            const char escaped = text_[pos_++];
-            switch (escaped) {
+        if (!Consume('"')) return false;
+        out.clear();
+        while (pos_ < input_.size()) {
+            const unsigned char c = static_cast<unsigned char>(input_[pos_++]);
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c != '\\') { out.push_back(static_cast<char>(c)); continue; }
+            if (pos_ >= input_.size()) return false;
+            const char esc = input_[pos_++];
+            switch (esc) {
                 case '"': out.push_back('"'); break;
                 case '\\': out.push_back('\\'); break;
                 case '/': out.push_back('/'); break;
@@ -115,22 +119,16 @@ private:
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
-                    uint32_t codePoint = 0;
-                    if (!ParseHex4(codePoint)) return false;
-                    if (codePoint >= 0xD800 && codePoint <= 0xDBFF) {
-                        if (pos_ + 2 > text_.size() || text_[pos_] != '\\' ||
-                            text_[pos_ + 1] != 'u') {
-                            return false;
-                        }
+                    unsigned int cp = 0;
+                    if (!ParseHex4(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (pos_ + 2 > input_.size() || input_[pos_] != '\\' || input_[pos_ + 1] != 'u') return false;
                         pos_ += 2;
-                        uint32_t low = 0;
+                        unsigned int low = 0;
                         if (!ParseHex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
-                        codePoint = 0x10000 + ((codePoint - 0xD800) << 10) +
-                                    (low - 0xDC00);
-                    } else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF) {
-                        return false;
-                    }
-                    AppendUtf8(out, codePoint);
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
+                    AppendUtf8(out, cp);
                     break;
                 }
                 default: return false;
@@ -139,318 +137,263 @@ private:
         return false;
     }
 
-    bool ParseHex4(uint32_t& out) {
-        if (pos_ + 4 > text_.size()) return false;
-        out = 0;
-        for (int i = 0; i < 4; ++i) {
-            const char ch = text_[pos_++];
-            out <<= 4;
-            if (ch >= '0' && ch <= '9') out += static_cast<uint32_t>(ch - '0');
-            else if (ch >= 'a' && ch <= 'f') out += static_cast<uint32_t>(ch - 'a' + 10);
-            else if (ch >= 'A' && ch <= 'F') out += static_cast<uint32_t>(ch - 'A' + 10);
-            else return false;
-        }
-        return true;
-    }
-
-    static void AppendUtf8(std::string& out, uint32_t codePoint) {
-        if (codePoint <= 0x7F) {
-            out.push_back(static_cast<char>(codePoint));
-        } else if (codePoint <= 0x7FF) {
-            out.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
-            out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-        } else if (codePoint <= 0xFFFF) {
-            out.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-        } else {
-            out.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-        }
-    }
-
     bool ParseNumber(double& out) {
-        SkipWhitespace();
-        const char* begin = text_.c_str() + pos_;
-        const char* end = text_.c_str() + text_.size();
-        const auto result = std::from_chars(begin, end, out, std::chars_format::general);
-        if (result.ec != std::errc{} || result.ptr == begin) return false;
-        pos_ = static_cast<size_t>(result.ptr - text_.c_str());
-        return true;
-    }
-
-    bool ParseBool(bool& out) {
-        SkipWhitespace();
-        if (text_.compare(pos_, 4, "true") == 0) {
-            pos_ += 4;
-            out = true;
-            return true;
+        const size_t start = pos_;
+        if (pos_ < input_.size() && input_[pos_] == '-') ++pos_;
+        if (pos_ >= input_.size()) return false;
+        if (input_[pos_] == '0') ++pos_;
+        else {
+            if (input_[pos_] < '1' || input_[pos_] > '9') return false;
+            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
         }
-        if (text_.compare(pos_, 5, "false") == 0) {
-            pos_ += 5;
-            out = false;
-            return true;
-        }
-        return false;
-    }
-
-    bool ParseNull() {
-        SkipWhitespace();
-        if (text_.compare(pos_, 4, "null") != 0) return false;
-        pos_ += 4;
-        return true;
-    }
-
-    bool SkipValue() {
-        SkipWhitespace();
-        if (End()) return false;
-        if (Peek() == '"') {
-            std::string ignored;
-            return ParseString(ignored);
-        }
-        if (Peek() == '{') {
+        if (pos_ < input_.size() && input_[pos_] == '.') {
             ++pos_;
-            while (!End()) {
-                if (Peek() == '}') {
-                    ++pos_;
-                    return true;
-                }
+            const size_t digits = pos_;
+            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+            if (pos_ == digits) return false;
+        }
+        if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < input_.size() && (input_[pos_] == '+' || input_[pos_] == '-')) ++pos_;
+            const size_t digits = pos_;
+            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+            if (pos_ == digits) return false;
+        }
+        const std::string token = input_.substr(start, pos_ - start);
+        char* end = nullptr;
+        out = std::strtod(token.c_str(), &end);
+        return end == token.c_str() + token.size() && std::isfinite(out);
+    }
+
+    bool ParseValue(JsonValue& out, unsigned int depth) {
+        if (depth > 64) return false;
+        SkipWs();
+        if (pos_ >= input_.size()) return false;
+        const char c = input_[pos_];
+        if (c == '"') {
+            out.type = JsonValue::Type::String;
+            return ParseString(out.string);
+        }
+        if (c == '{') {
+            ++pos_;
+            out.type = JsonValue::Type::Object;
+            SkipWs();
+            if (Consume('}')) return true;
+            while (true) {
+                SkipWs();
                 std::string key;
-                if (!ParseString(key) || !Expect(':') || !SkipValue()) return false;
-                SkipWhitespace();
-                if (Peek() == ',') {
-                    ++pos_;
-                    continue;
-                }
-                if (Peek() == '}') {
-                    ++pos_;
-                    return true;
-                }
-                return false;
+                if (!ParseString(key)) return false;
+                SkipWs();
+                if (!Consume(':')) return false;
+                JsonValue value;
+                if (!ParseValue(value, depth + 1)) return false;
+                out.object[std::move(key)] = std::move(value);
+                SkipWs();
+                if (Consume('}')) return true;
+                if (!Consume(',')) return false;
             }
-            return false;
         }
-        if (Peek() == '[') {
+        if (c == '[') {
             ++pos_;
-            while (!End()) {
-                if (Peek() == ']') {
-                    ++pos_;
-                    return true;
-                }
-                if (!SkipValue()) return false;
-                SkipWhitespace();
-                if (Peek() == ',') {
-                    ++pos_;
-                    continue;
-                }
-                if (Peek() == ']') {
-                    ++pos_;
-                    return true;
-                }
-                return false;
+            out.type = JsonValue::Type::Array;
+            SkipWs();
+            if (Consume(']')) return true;
+            while (true) {
+                JsonValue value;
+                if (!ParseValue(value, depth + 1)) return false;
+                out.array.push_back(std::move(value));
+                SkipWs();
+                if (Consume(']')) return true;
+                if (!Consume(',')) return false;
             }
-            return false;
         }
-        if (Peek() == 't' || Peek() == 'f') {
-            bool ignored = false;
-            return ParseBool(ignored);
+        if (input_.compare(pos_, 4, "true") == 0) {
+            pos_ += 4; out.type = JsonValue::Type::Boolean; out.boolean = true; return true;
         }
-        if (Peek() == 'n') return ParseNull();
-        double ignored = 0.0;
-        return ParseNumber(ignored);
-    }
-
-    bool ParseCookieArray(std::vector<CookieRecord>& cookies) {
-        if (!Expect('[')) return false;
-        SkipWhitespace();
-        if (Peek() == ']') {
-            ++pos_;
-            return true;
+        if (input_.compare(pos_, 5, "false") == 0) {
+            pos_ += 5; out.type = JsonValue::Type::Boolean; out.boolean = false; return true;
         }
-
-        while (!End()) {
-            CookieRecord cookie;
-            if (!ParseCookieObject(cookie)) return false;
-            cookies.push_back(cookie);
-            SkipWhitespace();
-            if (Peek() == ',') {
-                ++pos_;
-                continue;
-            }
-            if (Peek() == ']') {
-                ++pos_;
-                return true;
-            }
-            return false;
+        if (input_.compare(pos_, 4, "null") == 0) {
+            pos_ += 4; out.type = JsonValue::Type::Null; return true;
         }
-
-        return false;
-    }
-
-    bool ParseLocalStorageObject(std::vector<LocalStorageRecord>& localStorage) {
-        if (!Expect('{')) return false;
-        while (!End()) {
-            SkipWhitespace();
-            if (Peek() == '}') {
-                ++pos_;
-                return true;
-            }
-
-            LocalStorageRecord record;
-            if (!ParseString(record.key) || !Expect(':') ||
-                !ParseString(record.value)) {
-                return false;
-            }
-            localStorage.push_back(record);
-
-            SkipWhitespace();
-            if (Peek() == ',') {
-                ++pos_;
-                continue;
-            }
-            if (Peek() == '}') {
-                ++pos_;
-                return true;
-            }
-            return false;
-        }
-        return false;
-    }
-
-    bool ParseCookieObject(CookieRecord& cookie) {
-        if (!Expect('{')) return false;
-        bool gotDomain = false;
-        bool gotName = false;
-        bool gotValue = false;
-        bool gotExpiration = false;
-
-        while (!End()) {
-            SkipWhitespace();
-            if (Peek() == '}') {
-                ++pos_;
-                return gotDomain && gotName && gotValue;
-            }
-
-            std::string key;
-            if (!ParseString(key) || !Expect(':')) return false;
-            if (key == "domain") {
-                gotDomain = ParseString(cookie.domain);
-            } else if (key == "name") {
-                gotName = ParseString(cookie.name);
-            } else if (key == "value") {
-                gotValue = ParseString(cookie.value);
-            } else if (key == "path") {
-                if (!ParseString(cookie.path)) return false;
-            } else if (key == "sameSite") {
-                if (!ParseString(cookie.sameSite)) return false;
-            } else if (key == "expirationDate" || key == "expires") {
-                gotExpiration = ParseNumber(cookie.expirationDate);
-                if (gotExpiration) cookie.session = false;
-            } else if (key == "secure") {
-                if (!ParseBool(cookie.secure)) return false;
-            } else if (key == "httpOnly") {
-                if (!ParseBool(cookie.httpOnly)) return false;
-            } else if (key == "session") {
-                if (!ParseBool(cookie.session)) return false;
-            } else if (key == "hostOnly") {
-                bool ignored = false;
-                if (!ParseBool(ignored)) return false;
-            } else if (!SkipValue()) {
-                return false;
-            }
-
-            if (key == "domain" && !gotDomain) return false;
-            if (key == "name" && !gotName) return false;
-            if (key == "value" && !gotValue) return false;
-            if ((key == "expirationDate" || key == "expires") && !gotExpiration) return false;
-
-            SkipWhitespace();
-            if (Peek() == ',') {
-                ++pos_;
-                continue;
-            }
-            if (Peek() == '}') {
-                ++pos_;
-                return gotDomain && gotName && gotValue;
-            }
-            return false;
-        }
-        return false;
+        out.type = JsonValue::Type::Number;
+        return ParseNumber(out.number);
     }
 };
+
+inline const JsonValue* Get(const JsonValue& value, const char* key) {
+    if (value.type != JsonValue::Type::Object) return nullptr;
+    const auto it = value.object.find(key);
+    return it == value.object.end() ? nullptr : &it->second;
+}
+
+inline std::string StringValue(const JsonValue* value, const std::string& fallback = {}) {
+    if (!value) return fallback;
+    if (value->type == JsonValue::Type::String) return value->string;
+    if (value->type == JsonValue::Type::Number) return std::to_string(value->number);
+    if (value->type == JsonValue::Type::Boolean) return value->boolean ? "true" : "false";
+    return fallback;
+}
+
+inline bool BoolValue(const JsonValue* value, bool fallback = false) {
+    if (!value) return fallback;
+    if (value->type == JsonValue::Type::Boolean) return value->boolean;
+    if (value->type == JsonValue::Type::Number) return value->number != 0.0;
+    if (value->type == JsonValue::Type::String) {
+        std::string s = value->string;
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s == "true" || s == "1" || s == "yes";
+    }
+    return fallback;
+}
+
+inline double NumberValue(const JsonValue* value, double fallback = 0.0) {
+    if (!value) return fallback;
+    if (value->type == JsonValue::Type::Number) return value->number;
+    if (value->type == JsonValue::Type::String) {
+        char* end = nullptr;
+        const double n = std::strtod(value->string.c_str(), &end);
+        if (end == value->string.c_str() + value->string.size() && std::isfinite(n)) return n;
+    }
+    return fallback;
+}
+
+inline std::string QuoteJson(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    const char hex[] = "0123456789abcdef";
+                    out += "\\u00"; out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]);
+                } else out.push_back(static_cast<char>(c));
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+inline std::string ToJson(const JsonValue& value) {
+    switch (value.type) {
+        case JsonValue::Type::Null: return "null";
+        case JsonValue::Type::Boolean: return value.boolean ? "true" : "false";
+        case JsonValue::Type::Number: return std::to_string(value.number);
+        case JsonValue::Type::String: return QuoteJson(value.string);
+        case JsonValue::Type::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < value.array.size(); ++i) { if (i) out += ','; out += ToJson(value.array[i]); }
+            return out + ']';
+        }
+        case JsonValue::Type::Object: {
+            std::string out = "{"; bool first = true;
+            for (const auto& item : value.object) { if (!first) out += ','; first = false; out += QuoteJson(item.first) + ':' + ToJson(item.second); }
+            return out + '}';
+        }
+    }
+    return "null";
+}
+
+inline bool AddCookie(const JsonValue& item, std::vector<CookieRecord>& cookies) {
+    if (item.type != JsonValue::Type::Object) return false;
+    CookieRecord c;
+    c.name = StringValue(Get(item, "name"));
+    c.value = StringValue(Get(item, "value"));
+    c.domain = StringValue(Get(item, "domain"));
+    c.path = StringValue(Get(item, "path"), "/");
+    c.secure = BoolValue(Get(item, "secure"));
+    c.httpOnly = BoolValue(Get(item, "httpOnly"), BoolValue(Get(item, "httponly")));
+    c.session = BoolValue(Get(item, "session"), true);
+    c.expirationDate = NumberValue(Get(item, "expirationDate"), NumberValue(Get(item, "expires")));
+    c.sameSite = StringValue(Get(item, "sameSite"), "lax");
+    if (c.name.empty() || c.domain.empty() || c.path.empty()) return false;
+    if (c.expirationDate > 0.0) c.session = false;
+    cookies.push_back(std::move(c));
+    return true;
+}
+
+} // namespace cookie_detail
 
 inline bool ParseCookieImportJson(const std::string& text,
                                   std::vector<CookieRecord>& cookies,
                                   std::vector<LocalStorageRecord>* localStorage = nullptr) {
     cookies.clear();
     if (localStorage) localStorage->clear();
-    CookieJsonParser parser(text);
-    return parser.Parse(cookies, localStorage);
+    cookie_detail::JsonValue root;
+    cookie_detail::JsonParser parser(text);
+    if (!parser.Parse(root)) return false;
+
+    const cookie_detail::JsonValue* cookieArray = nullptr;
+    if (root.type == cookie_detail::JsonValue::Type::Array) cookieArray = &root;
+    else cookieArray = cookie_detail::Get(root, "cookies");
+    if (cookieArray && cookieArray->type == cookie_detail::JsonValue::Type::Array) {
+        for (const auto& item : cookieArray->array) cookie_detail::AddCookie(item, cookies);
+    } else if (cookieArray) return false;
+
+    const cookie_detail::JsonValue* storage = cookie_detail::Get(root, "localStorage");
+    if (localStorage && storage && storage->type == cookie_detail::JsonValue::Type::Object) {
+        for (const auto& item : storage->object) {
+            const std::string value = item.second.type == cookie_detail::JsonValue::Type::String
+                ? item.second.string : cookie_detail::ToJson(item.second);
+            localStorage->push_back({item.first, value});
+        }
+    }
+    return cookieArray != nullptr || (storage && storage->type == cookie_detail::JsonValue::Type::Object);
 }
 
 inline bool ParseNetscapeCookieText(const std::string& text,
                                     std::vector<CookieRecord>& cookies) {
     cookies.clear();
-    std::istringstream input(text);
-    std::string line;
-    while (std::getline(input, line)) {
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t end = text.find('\n', pos);
+        std::string line = text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-
         bool httpOnly = false;
-        if (line.rfind("#HttpOnly_", 0) == 0) {
-            httpOnly = true;
-            line.erase(0, 10);
-        } else if (line.front() == '#') {
-            continue;
-        }
+        if (line.rfind("#HttpOnly_", 0) == 0) { httpOnly = true; line.erase(0, 10); }
+        else if (line.empty() || line[0] == '#') { if (end == std::string::npos) break; pos = end + 1; continue; }
 
         std::vector<std::string> fields;
-        size_t start = 0;
+        size_t fieldStart = 0;
         while (true) {
-            const size_t tab = line.find('\t', start);
-            fields.push_back(line.substr(start, tab - start));
+            const size_t tab = line.find('\t', fieldStart);
+            fields.push_back(line.substr(fieldStart, tab == std::string::npos ? std::string::npos : tab - fieldStart));
             if (tab == std::string::npos) break;
-            start = tab + 1;
+            fieldStart = tab + 1;
         }
-        if (fields.size() != 7) continue;
-
-        double expires = 0.0;
-        const auto result = std::from_chars(fields[4].data(),
-                                            fields[4].data() + fields[4].size(),
-                                            expires,
-                                            std::chars_format::general);
-        if (result.ec != std::errc{} || result.ptr != fields[4].data() + fields[4].size()) {
-            continue;
+        if (fields.size() >= 7) {
+            CookieRecord c;
+            c.domain = fields[0];
+            c.path = fields[2].empty() ? "/" : fields[2];
+            c.secure = fields[3] == "TRUE" || fields[3] == "true";
+            c.httpOnly = httpOnly;
+            char* expEnd = nullptr;
+            const double expires = std::strtod(fields[4].c_str(), &expEnd);
+            c.expirationDate = (expEnd == fields[4].c_str() + fields[4].size()) ? expires : 0.0;
+            c.session = c.expirationDate <= 0.0;
+            c.name = fields[5];
+            c.value = fields[6];
+            if (!c.domain.empty() && !c.name.empty()) cookies.push_back(std::move(c));
         }
-
-        CookieRecord cookie;
-        cookie.domain = fields[0];
-        cookie.path = fields[2];
-        cookie.secure = (fields[3] == "TRUE");
-        cookie.expirationDate = expires;
-        cookie.session = (expires <= 0.0);
-        cookie.name = fields[5];
-        cookie.value = fields[6];
-        cookie.httpOnly = httpOnly;
-        cookies.push_back(cookie);
+        if (end == std::string::npos) break;
+        pos = end + 1;
     }
-    return !cookies.empty();
+    return true;
 }
 
 inline bool ParseCookieImportText(const std::string& text,
                                   std::vector<CookieRecord>& cookies,
                                   std::vector<LocalStorageRecord>* localStorage = nullptr) {
-    std::vector<CookieRecord> jsonCookies;
-    std::vector<LocalStorageRecord> jsonLocalStorage;
-    if (ParseCookieImportJson(text, jsonCookies,
-                              localStorage ? &jsonLocalStorage : nullptr)) {
-        cookies = std::move(jsonCookies);
-        if (localStorage) *localStorage = std::move(jsonLocalStorage);
-        return true;
-    }
+    size_t first = 0;
+    while (first < text.size() && std::isspace(static_cast<unsigned char>(text[first]))) ++first;
+    if (first < text.size() && (text[first] == '{' || text[first] == '['))
+        return ParseCookieImportJson(text, cookies, localStorage);
     if (localStorage) localStorage->clear();
     return ParseNetscapeCookieText(text, cookies);
 }

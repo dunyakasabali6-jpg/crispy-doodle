@@ -1,7 +1,7 @@
 // Padre Terminal - Win32 C++20 + WebView2 kabugu (2 cekirdek / 4 GB makine icin).
 // Telegram ve Google girisi icindir; Google popup icinde tamamlanir.
-// Saf mantik logic.h'de; sayfa script'i exe'nin yanindaki lite-main.js'tir.
-// Log: %LOCALAPPDATA%\\PadreTerminal\\log.txt
+// Saf mantik logic.h'de; izleme/CDP debug_telemetry.h'de; sayfa script'i exe yanindaki lite-main.js'tir.
+// Log & dokumler: %LOCALAPPDATA%\\PadreTerminal\\
 
 #include <windows.h>
 #include <shellapi.h>
@@ -14,10 +14,12 @@
 
 #include "logic.h"
 #include "cookie_import.h"
+#include "debug_telemetry.h"
 #include "resource.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <cwctype>
 #include <filesystem>
@@ -62,13 +64,14 @@ bool g_minimized = false;
 
 constexpr UINT kMsgBrowserGone = WM_APP + 2;
 constexpr UINT kMsgCrashLoop = WM_APP + 3;
+constexpr UINT_PTR kTimerTelemetry = 1;
 constexpr ULONG kCookieDropData = 0x50414443; // "PADC"
 
-// --- Calisma zamani secenekleri, log, yardimcilar -------------------------------
-// URL yardimcilari (ExtractHttpsHost, izin listeleri ...) logic.h'ye tasindi.
 using padre::ToLower;
 
 padre::Options g_opt;
+padre::DebugTelemetry g_telemetry;
+std::wstring g_currentMainUrl = kStartUrl;
 std::filesystem::path g_cookieImportPath;
 std::wstring g_localStorageScript;
 std::wstring g_baseTitle = kAppTitle;
@@ -119,7 +122,6 @@ void Log(const std::wstring& msg) {
     CloseHandle(h);
 }
 
-// UTF-8 (BOM'lu olabilir) metin dosyasini okur; bulunamazsa bos string.
 std::wstring ReadTextFileUtf8(const std::wstring& path) {
     std::ifstream f(std::filesystem::path(path), std::ios::binary);
     if (!f.good()) return std::wstring();
@@ -161,28 +163,7 @@ std::wstring Utf8ToWide(const std::string& text) {
 }
 
 std::string JsonEscapeString(const std::string& text) {
-    std::string out = "\"";
-    for (const unsigned char ch : text) {
-        switch (ch) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (ch < 0x20) {
-                    char hex[7]{};
-                    snprintf(hex, sizeof(hex), "\\u%04X", static_cast<unsigned int>(ch));
-                    out += hex;
-                } else {
-                    out.push_back(static_cast<char>(ch));
-                }
-        }
-    }
-    out.push_back('"');
-    return out;
+    return padre::telem_util::JsonEscape(text);
 }
 
 std::wstring BuildLocalStorageScript(
@@ -201,13 +182,29 @@ std::wstring BuildLocalStorageScript(
     return Utf8ToWide(script);
 }
 
+std::wstring BuildOptimizerConfigScript(const padre::Options& o) {
+    if (o.safe) return {};
+    auto b = [](bool v) { return v ? L"true" : L"false"; };
+    return L"window.__PADRE_OPT__={"
+           L"blockTelemetry:" + std::wstring(b(!o.noBlockTelemetry)) +
+           L",staticThumbs:" + b(o.staticThumbs) +
+           L",perfCss:" + b(o.perfCss) +
+           L",blockTwitter:" + b(o.blockTwitter) +
+           L",blockChartPreload:" + b(o.blockChartPreload) +
+           L",hideBars:" + b(o.hideBars) +
+           L",hideThumbs:" + b(o.hideThumbs) +
+           L",batchMs:" + std::to_wstring(o.batchMs) +
+           L",profiler:" + b(o.profile) +
+           L"};";
+}
+
 std::wstring GetAppDataDir() {
     PWSTR localAppData = nullptr;
     std::wstring base = L".";
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
         base = localAppData;
     }
-    CoTaskMemFree(localAppData); // safe with null
+    CoTaskMemFree(localAppData);
     return base + L"\\PadreTerminal";
 }
 
@@ -364,7 +361,6 @@ void ImportCookiesFromExeDir(ICoreWebView2* webview) {
     if (!cookiePath.empty()) ImportCookiesFromPath(webview, cookiePath);
 }
 
-// Sayfa script'i: exe'nin yanindaki lite-main.js (bir kez okunur). --safe: bos.
 const std::wstring& GetInjectedScript() {
     static bool built = false;
     static std::wstring script;
@@ -386,7 +382,7 @@ void ApplyLockedSettings(ICoreWebView2* wv, bool allowDevTools) {
 
     s->put_IsScriptEnabled(TRUE);
     s->put_AreDefaultScriptDialogsEnabled(TRUE);
-    s->put_IsWebMessageEnabled(FALSE);
+    s->put_IsWebMessageEnabled(FALSE);   // guvenlik: profiler ExecuteScript ile pull edilir
     s->put_AreHostObjectsAllowed(FALSE);
     s->put_AreDevToolsEnabled(allowDevTools ? TRUE : FALSE);
     s->put_AreDefaultContextMenusEnabled(TRUE);
@@ -403,10 +399,13 @@ void ApplyLockedSettings(ICoreWebView2* wv, bool allowDevTools) {
     }
     ComPtr<ICoreWebView2Settings6> s6;
     if (SUCCEEDED(s.As(&s6))) s6->put_IsSwipeNavigationEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings8> s8;
+    if (SUCCEEDED(s.As(&s8)) && !g_opt.safe && !g_opt.keepSmartScreen) {
+        // Her navigasyonda Microsoft'a URL itibar sorgusu gitmesini ve gecikmeyi kapatir.
+        s8->put_IsReputationCheckingRequired(FALSE);
+    }
 }
 
-// Avoid an endless reload loop if the renderer keeps crashing: at most 3
-// reloads within 60 seconds.
 bool AllowAutoReload() {
     static ULONGLONG windowStart = 0;
     static int count = 0;
@@ -433,8 +432,6 @@ void SpawnPopupWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
         args->put_Handled(TRUE);
         return;
     }
-
-    // g_env yoksa hiç pencere açılmaz (USERDATA'da asılı işaretçi kalmasın).
     if (!g_env) {
         args->put_Handled(TRUE);
         deferral->Complete();
@@ -464,8 +461,6 @@ void SpawnPopupWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
             [rawPopup, args = ComPtr<ICoreWebView2NewWindowRequestedEventArgs>(args), deferral](
                 HRESULT hr, ICoreWebView2Controller* ctrl) -> HRESULT {
                 bool ok = false;
-                // Pencere denetleyici hazır olmadan kapatılmış olabilir: rawPopup'ı
-                // kullanmadan önce hâlâ listede olduğunu doğrula.
                 if (PopupAlive(rawPopup) && SUCCEEDED(hr) && ctrl) {
                     rawPopup->controller = ctrl;
                     ctrl->get_CoreWebView2(&rawPopup->webview);
@@ -481,7 +476,6 @@ void SpawnPopupWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
                 }
                 if (!ok) {
                     Log(L"POPUP denetleyicisi kurulamadı hr=0x" + Hex(static_cast<unsigned long>(hr)));
-                    // Boş pencere ekranda kalmasın.
                     if (PopupAlive(rawPopup)) PostMessageW(rawPopup->hwnd, WM_CLOSE, 0, 0);
                 }
                 args->put_Handled(TRUE);
@@ -492,15 +486,74 @@ void SpawnPopupWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
     if (FAILED(callHr)) {
         Log(L"POPUP CreateCoreWebView2Controller çağrısı başarısız hr=0x" + Hex(static_cast<unsigned long>(callHr)));
         args->put_Handled(TRUE);
-        DestroyWindow(hwnd);  // WM_DESTROY popup'ı listeden siler
+        DestroyWindow(hwnd);
         deferral->Complete();
     }
+}
+
+void AttachDiagnosticHotkeys(ICoreWebView2Controller* ctrl) {
+    if (!ctrl) return;
+    ctrl->add_AcceleratorKeyPressed(
+        Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+            [](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) -> HRESULT {
+                COREWEBVIEW2_KEY_EVENT_KIND kind{};
+                UINT vk = 0;
+                if (FAILED(args->get_KeyEventKind(&kind)) || FAILED(args->get_VirtualKey(&vk))) {
+                    return S_OK;
+                }
+                if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
+                    kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) {
+                    return S_OK;
+                }
+                const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (!ctrlDown || !shiftDown) return S_OK;
+
+                switch (vk) {
+                case 'M':
+                    g_telemetry.OpenTaskManager();
+                    args->put_Handled(TRUE);
+                    break;
+                case 'E':
+                    g_telemetry.ExportDump();
+                    args->put_Handled(TRUE);
+                    break;
+                case 'T':
+                    g_telemetry.ToggleTrace();
+                    args->put_Handled(TRUE);
+                    break;
+                case 'G':
+                    g_telemetry.TriggerGarbageCollection();
+                    args->put_Handled(TRUE);
+                    break;
+                default:
+                    break;
+                }
+                return S_OK;
+            }).Get(),
+        nullptr);
+}
+
+std::wstring ResolveSafeCorsOrigin(ICoreWebView2WebResourceRequest* req) {
+    ComPtr<ICoreWebView2HttpRequestHeaders> reqHeaders;
+    if (req && SUCCEEDED(req->get_Headers(&reqHeaders)) && reqHeaders) {
+        CoTaskStr origin;
+        if (SUCCEEDED(reqHeaders->GetHeader(L"Origin", &origin.ptr)) && origin.ptr) {
+            std::wstring o(origin.ptr);
+            std::wstring host;
+            if (padre::ExtractHttpsHost(o, host) &&
+                (padre::HostMatchesSuffix(host, L"padre.gg") || host == L"terminal.pump.fun")) {
+                return o;
+            }
+        }
+    }
+    return L"https://trade.padre.gg";
 }
 
 void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHwnd) {
     wv->add_NavigationStarting(
         Callback<ICoreWebView2NavigationStartingEventHandler>(
-            [isPopup, ownerHwnd](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+            [isPopup](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                 CoTaskStr uri;
                 if (SUCCEEDED(args->get_Uri(&uri.ptr)) && uri.ptr) {
                     const std::wstring url(uri.ptr);
@@ -509,6 +562,8 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                                  : padre::IsMainNavAllowed(url, g_opt.allowHosts));
                     if (!allowed) {
                         args->put_Cancel(TRUE);
+                    } else if (!isPopup && padre::ToLower(url) != L"about:blank") {
+                        g_currentMainUrl = url;
                     }
                     Log(std::wstring(isPopup ? L"NAV(popup) " : L"NAV ") +
                         (allowed ? L"izinli   " : L"ENGELLI  ") + padre::RedactUrl(url));
@@ -555,9 +610,18 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
         return;
     }
 
-    // Renderer çökerse boş ekranda kalma: otomatik Reload (döngü korumalı).
-    // Her olay log'a yazılır; yeniden başlatma başlıkta görünür (işlem ortasında
-    // olduysa çift emir göndermeden önce durumu kontrol et).
+    // SPA route degisikliklerinde (pushState) g_currentMainUrl guncel kalsin (/trenches tespiti icin).
+    wv->add_SourceChanged(
+        Callback<ICoreWebView2SourceChangedEventHandler>(
+            [](ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
+                CoTaskStr src;
+                if (SUCCEEDED(sender->get_Source(&src.ptr)) && src.ptr) {
+                    g_currentMainUrl = src.ptr;
+                }
+                return S_OK;
+            }).Get(),
+        nullptr);
+
     wv->add_ProcessFailed(
         Callback<ICoreWebView2ProcessFailedEventHandler>(
             [ownerHwnd](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
@@ -577,6 +641,7 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                     }
                 }
                 Log(L"PROCESS FAILED " + detail);
+                g_telemetry.OnProcessFailed(detail);
 
                 switch (kind) {
                 case COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED:
@@ -598,20 +663,47 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                     }
                     break;
                 default:
-                    break;  // GPU / yanıt vermeyen renderer vb.: yalnızca log
+                    break;
                 }
                 return S_OK;
             }).Get(),
         nullptr);
 
-    // Telemetri isteklerine sahte 204 (WebResourceRequested). --safe ile kapanir.
-    if (!g_opt.safe) {
-        const wchar_t* blockPatterns[] = {
-            L"https://trade.padre.gg/frontend-logs/*",
-            L"https://trade.padre.gg/token-interactions/hover*",
-            L"https://terminal.pump.fun/frontend-logs/*",
-            L"https://terminal.pump.fun/token-interactions/hover*"
-        };
+    // Genisletilmis telemetri / RUM susturma + opsiyonel /trenches kurallari (WebResourceRequested).
+    const bool enableWrr = !g_opt.safe &&
+        (!g_opt.noBlockTelemetry || g_opt.blockTwitter || g_opt.hideThumbs || g_opt.staticThumbs);
+    if (enableWrr) {
+        std::vector<const wchar_t*> blockPatterns;
+        if (!g_opt.noBlockTelemetry) {
+            blockPatterns = {
+                L"https://trade.padre.gg/frontend-logs*",
+                L"https://trade.padre.gg/token-interactions/hover*",
+                L"https://trade.padre.gg/cdn-cgi/rum*",
+                L"https://terminal.pump.fun/frontend-logs*",
+                L"https://terminal.pump.fun/token-interactions/hover*",
+                L"https://terminal.pump.fun/cdn-cgi/rum*",
+                L"https://static.cloudflareinsights.com/*",
+                L"https://dd.padre.gg/*",
+                L"https://*.datadoghq.com/*",
+                L"https://*.datadoghq.eu/*",
+                L"https://*.datadoghq-browser-agent.com/*",
+                L"https://mixpanel.com/*",
+                L"https://*.mixpanel.com/*",
+                L"https://*.google-analytics.com/*",
+                L"https://*.analytics.google.com/*",
+                L"https://*.googletagmanager.com/*",
+                L"https://*.amplitude.com/*",
+                L"https://*.posthog.com/*",
+                L"https://*.sentry.io/*",
+                L"https://*.hotjar.com/*",
+                L"https://*.segment.io/*",
+                L"https://*.segment.com/*"
+            };
+        }
+        if (g_opt.blockTwitter) blockPatterns.push_back(L"https://twitter-public.padre.gg/*");
+        if (g_opt.hideThumbs) blockPatterns.push_back(L"https://thumbnails.padre.gg/*");
+        if (g_opt.staticThumbs) blockPatterns.push_back(L"https://trade.padre.gg/cdn-cgi/image/*");
+
         ComPtr<ICoreWebView2_22> wv22;
         if (SUCCEEDED(wv->QueryInterface(IID_PPV_ARGS(&wv22))) && wv22) {
             for (const wchar_t* pat : blockPatterns) {
@@ -632,29 +724,83 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                     if (!g_env) return S_OK;
                     ComPtr<ICoreWebView2WebResourceRequest> req;
                     CoTaskStr uri;
-                    std::wstring headers = L"Access-Control-Allow-Origin: https://trade.padre.gg\r\nAccess-Control-Allow-Credentials: true";
-                    if (SUCCEEDED(args->get_Request(&req)) && req && SUCCEEDED(req->get_Uri(&uri.ptr)) && uri.ptr) {
-                        if (ToLower(uri.ptr).find(L"terminal.pump.fun") != std::wstring::npos) {
-                            headers = L"Access-Control-Allow-Origin: https://terminal.pump.fun\r\nAccess-Control-Allow-Credentials: true";
+                    if (FAILED(args->get_Request(&req)) || !req ||
+                        FAILED(req->get_Uri(&uri.ptr)) || !uri.ptr) {
+                        return S_OK;
+                    }
+
+                    // 1) /trenches staticThumbs: /cdn-cgi/image/... anim=true -> 64x64 anim=false (307)
+                    if (g_opt.staticThumbs && padre::IsTrenchesPath(g_currentMainUrl)) {
+                        std::wstring rewritten;
+                        if (padre::RewriteStaticThumbUrl(uri.ptr, rewritten)) {
+                            g_telemetry.RecordThumbRewritten();
+                            const std::wstring redirHeaders =
+                                L"Location: " + rewritten + L"\r\n"
+                                L"Cache-Control: public, max-age=3600";
+                            ComPtr<IStream> empty;
+                            empty.Attach(SHCreateMemStream(nullptr, 0));
+                            ComPtr<ICoreWebView2WebResourceResponse> resp;
+                            if (SUCCEEDED(g_env->CreateWebResourceResponse(
+                                    empty.Get(), 307, L"Temporary Redirect",
+                                    redirHeaders.c_str(), &resp))) {
+                                args->put_Response(resp.Get());
+                            }
+                            return S_OK;
                         }
                     }
-                    ComPtr<IStream> emptyStream;
-                    emptyStream.Attach(SHCreateMemStream(nullptr, 0));
+
+                    // 2) Telemetri & opsiyonel /trenches engelleme
+                    const padre::BlockCategory cat =
+                        padre::ClassifyBlockedRequest(uri.ptr, g_currentMainUrl, g_opt);
+                    if (cat == padre::BlockCategory::None) return S_OK;
+
+                    g_telemetry.RecordBlocked(cat);
+
+                    CoTaskStr method;
+                    bool isOptions = false;
+                    if (SUCCEEDED(req->get_Method(&method.ptr)) && method.ptr) {
+                        isOptions = (padre::ToLower(method.ptr) == L"options");
+                    }
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                    args->get_ResourceContext(&ctx);
+                    const bool isScript = (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT);
+                    const bool isStyle = (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET);
+
+                    const padre::MockResponseSpec spec =
+                        padre::GetMockResponseForCategory(cat, isOptions, isScript, isStyle);
+
+                    const std::wstring origin = ResolveSafeCorsOrigin(req.Get());
+                    std::wstring headers =
+                        L"Access-Control-Allow-Origin: " + origin + L"\r\n"
+                        L"Access-Control-Allow-Credentials: true\r\n"
+                        L"Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n"
+                        L"Access-Control-Allow-Headers: *\r\n"
+                        L"Cache-Control: no-store";
+                    if (spec.contentType && spec.contentType[0] != L'\0') {
+                        headers += L"\r\nContent-Type: ";
+                        headers += spec.contentType;
+                    }
+
+                    const UINT bodyLen = static_cast<UINT>(strlen(spec.body));
+                    ComPtr<IStream> stream;
+                    stream.Attach(SHCreateMemStream(
+                        bodyLen ? reinterpret_cast<const BYTE*>(spec.body) : nullptr, bodyLen));
                     ComPtr<ICoreWebView2WebResourceResponse> resp;
                     if (SUCCEEDED(g_env->CreateWebResourceResponse(
-                            emptyStream.Get(), 204, L"No Content", headers.c_str(), &resp))) {
+                            stream.Get(), spec.statusCode, spec.reason,
+                            headers.c_str(), &resp))) {
                         args->put_Response(resp.Get());
                     }
                     return S_OK;
                 }).Get(),
             nullptr);
+        Log(L"C++ telemetri susturma / rewrite (WRR) AKTIF (" +
+            std::to_wstring(blockPatterns.size()) + L" filtre)");
     } else {
         Log(L"C++ istek engelleme (WRR) KAPALI");
     }
 }
 
-// Pencere küçültülünce render'ı durdur (put_IsVisible) ve bellek hedefini düşür;
-// geri gelince ikisini de yükselt. Yalnızca durum DEĞİŞİNCE çalışır.
 void SetMainMinimized(bool minimized) {
     if (g_minimized == minimized) return;
     g_minimized = minimized;
@@ -675,8 +821,6 @@ void SetMainMinimized(bool minimized) {
 }
 
 // --- Pencere durumu: konum / boyut / büyütülmüş / zoom ----------------------
-// %LOCALAPPDATA%\PadreTerminal\window.ini
-
 std::wstring GetStatePath() { return GetAppDataDir() + L"\\window.ini"; }
 
 bool ReadIniInt(const wchar_t* key, long& out) {
@@ -689,10 +833,10 @@ bool ReadIniInt(const wchar_t* key, long& out) {
 }
 
 struct SavedWindow {
-    bool valid = false;  // konum/boyut kullanılabilir mi
+    bool valid = false;
     RECT rc{};
     bool maximized = false;
-    double zoom = 0.0;   // 0 = kayıt yok
+    double zoom = 0.0;
 };
 
 SavedWindow LoadWindowState() {
@@ -704,7 +848,7 @@ SavedWindow LoadWindowState() {
     if (!ReadIniInt(L"x", x) || !ReadIniInt(L"y", y) || !ReadIniInt(L"w", w) || !ReadIniInt(L"h", h)) return s;
     if (w < 400 || h < 300 || w > 10000 || h > 10000) return s;
     s.rc = RECT{ x, y, x + w, y + h };
-    if (!MonitorFromRect(&s.rc, MONITOR_DEFAULTTONULL)) return s;  // kayıtlı monitör artık yok
+    if (!MonitorFromRect(&s.rc, MONITOR_DEFAULTTONULL)) return s;
     s.valid = true;
     if (ReadIniInt(L"max", mx)) s.maximized = (mx != 0);
     return s;
@@ -731,8 +875,6 @@ void SaveWindowState(HWND hwnd) {
     }
 }
 
-// Koyu baslik cubugu. Windows 11'de cubugun rengi uygulama arka planiyla ayni olur;
-// desteklemeyen surumlerde cagri sessizce basarisiz olur.
 void ApplyDarkTitleBar(HWND hwnd) {
     const BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
@@ -744,6 +886,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     switch (msg) {
     case WM_CREATE:
         ApplyDarkTitleBar(hwnd);
+        return 0;
+    case WM_TIMER:
+        if (wParam == kTimerTelemetry) {
+            g_telemetry.Tick();
+        }
         return 0;
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
@@ -786,7 +933,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case kMsgCrashLoop:
         MessageBoxW(hwnd,
             L"Sayfa sürekli çöküyor. Uygulamayı şu anahtarla başlatmayı dene:\n\n"
-            L"--extra-args=--js-flags=--max-old-space-size=512",
+            L"--max-heap=512",
             kAppTitle, MB_OK | MB_ICONWARNING);
         return 0;
     case WM_CLOSE:
@@ -794,6 +941,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        KillTimer(hwnd, kTimerTelemetry);
         PostQuitMessage(0);
         return 0;
     default:
@@ -805,7 +953,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return DefWindowProcW(hwnd, msg, wParam, lParam);  // pencere basligi burada ayarlanir
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     auto* popup = reinterpret_cast<PopupWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
@@ -824,7 +972,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_DESTROY:
         if (popup) {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); // erase() popup'ı serbest bırakır; asılı işaretçi kalmasın
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if (popup->controller) popup->controller->Close();
             g_popups.erase(
                 std::remove_if(g_popups.begin(), g_popups.end(),
@@ -844,10 +992,10 @@ void StartNavigation() {
     g_mainWebView->Navigate(kStartUrl);
 }
 
-// Script kaydi BITINCE Navigate edilir; boylece ilk yuklemede de devrededir.
 void InjectThenNavigate() {
     const std::wstring& script = GetInjectedScript();
-    const std::wstring startupScript = g_localStorageScript + script;
+    const std::wstring optScript = BuildOptimizerConfigScript(g_opt);
+    const std::wstring startupScript = g_localStorageScript + optScript + script;
     const HRESULT addHr = startupScript.empty() ? S_FALSE :
         g_mainWebView->AddScriptToExecuteOnDocumentCreated(
             startupScript.c_str(),
@@ -866,7 +1014,6 @@ void InjectThenNavigate() {
     StartNavigation();
 }
 
-// Gezinti ve acilis zamani gunlugu.
 void AttachMainEventLogging() {
     if (!g_mainWebView) return;
 
@@ -879,6 +1026,7 @@ void AttachMainEventLogging() {
                 args->get_WebErrorStatus(&status);
                 CoTaskStr src;
                 sender->get_Source(&src.ptr);
+                if (src.ptr) g_currentMainUrl = src.ptr;
                 Log(std::wstring(L"NAV tamam  ok=") + (ok ? L"1" : L"0") + L"  hata=" +
                     std::to_wstring(static_cast<int>(status)) + L"  " +
                     (src.ptr ? padre::RedactUrl(src.ptr) : std::wstring()));
@@ -920,6 +1068,8 @@ HRESULT OnControllerCreated(HRESULT ctrlHr, ICoreWebView2Controller* ctrl) {
     ctrl->put_Bounds(rc);
     if (g_savedZoom > 0.0) ctrl->put_ZoomFactor(g_savedZoom);
 
+    AttachDiagnosticHotkeys(ctrl);
+
     if (!g_mainWebView) return S_OK;
 
     if (g_cookieImportPath.empty()) {
@@ -931,6 +1081,10 @@ HRESULT OnControllerCreated(HRESULT ctrlHr, ICoreWebView2Controller* ctrl) {
 
     AttachSecurityAndPerfHandlers(g_mainWebView.Get(), false, g_mainHwnd);
     AttachMainEventLogging();
+    g_telemetry.AttachWebView(g_mainWebView.Get());
+    if (g_opt.debug) {
+        SetTimer(g_mainHwnd, kTimerTelemetry, 5000, nullptr);
+    }
     InjectThenNavigate();
     return S_OK;
 }
@@ -945,6 +1099,8 @@ HRESULT OnEnvCreated(HRESULT envHr, ICoreWebView2Environment* env) {
         return envHr;
     }
     g_env = env;
+    g_telemetry.AttachEnvironment(env);
+
     CoTaskStr ver;
     env->get_BrowserVersionString(&ver.ptr);
     Log(std::wstring(L"WebView2 runtime ") + (ver.ptr ? ver.ptr : L"?") + L"  - ortam hazır");
@@ -1013,7 +1169,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         return 0;
     }
 
-    // --- log ---------------------------------------------------------------
     const std::wstring appDir = GetAppDataDir();
     SHCreateDirectoryExW(nullptr, appDir.c_str(), nullptr);
     g_logPath = appDir + L"\\log.txt";
@@ -1039,12 +1194,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     for (const auto& u : g_opt.unknown) Log(L"UYARI: tanınmayan anahtar: " + u);
 
     if (g_opt.safe) g_baseTitle += L"  [SAFE]";
+    else if (g_opt.debugAll) g_baseTitle += L"  [DEBUG-ALL]";
+    else if (g_opt.debug) g_baseTitle += L"  [DEBUG]";
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     HBRUSH bgBrush = CreateSolidBrush(RGB(11, 14, 20));
-
     const HICON icon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP));
     const HICON iconSmall = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
@@ -1072,7 +1228,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     popupWc.lpszClassName = kPopupClass;
     RegisterClassExW(&popupWc);
 
-    // Kayıtlı konum/boyut varsa onu kullan; yoksa 1024x700 (1366x768 @ %100 için uygun).
     const SavedWindow saved = LoadWindowState();
     g_savedZoom = saved.zoom;
     int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT, ww = 1024, wh = 700;
@@ -1090,6 +1245,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         nullptr, nullptr, hInstance, nullptr);
 
     if (!g_mainHwnd) return 1;
+
+    g_telemetry.Init(appDir, g_opt, g_mainHwnd, Log);
+
     ShowWindow(g_mainHwnd, (saved.valid && saved.maximized) ? SW_SHOWMAXIMIZED : nCmdShow);
     UpdateWindow(g_mainHwnd);
     Log(L"pencere gösterildi");
@@ -1099,6 +1257,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     options->put_AdditionalBrowserArguments(browserArgs.c_str());
     options->put_IsCustomCrashReportingEnabled(TRUE);
     options->put_ExclusiveUserDataFolderAccess(TRUE);
+
+    // Ek takip-engelleme katmaninin CPU yukunu kapat (hedefli C++ WRR engellemesi devrede).
+    ComPtr<ICoreWebView2EnvironmentOptions5> opts5;
+    if (!g_opt.safe && SUCCEEDED(options.As(&opts5)) && opts5) {
+        opts5->put_EnableTrackingPrevention(FALSE);
+    }
 
     const std::wstring udfPath = GetIsolatedUdfPath();
     Log(L"udf=" + udfPath);
@@ -1124,6 +1288,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     }
 
     Log(L"==== kapanıyor ====");
+    g_telemetry.Shutdown();
     if (g_mainController) g_mainController->Close();
     g_mainWebView.Reset();
     g_mainController.Reset();

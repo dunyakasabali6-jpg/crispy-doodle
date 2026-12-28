@@ -6,6 +6,14 @@ deps/
 out/
 wv2.zip
 *.log
+/nuget.exe
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+/cookies.txt
+/cookies.json
 
 # Old session dumps must never reach the repo
 seed-session.json

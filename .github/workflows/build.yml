@@ -21,7 +21,7 @@ jobs:
       - name: Download Microsoft.Web.WebView2 SDK
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.3650.58" -OutFile wv2.zip
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.4443.33" -OutFile wv2.zip
           Expand-Archive -Path wv2.zip -DestinationPath deps/webview2 -Force
 
       - name: Configure
@@ -38,7 +38,7 @@ jobs:
         run: |
           $d = 'dist\PadreTerminal-portable'
           New-Item -ItemType Directory -Force -Path $d | Out-Null
-          Copy-Item -Path build\Release\PadreTerminal.exe, extension\lite-main.js, README.md -Destination $d
+          Copy-Item -Path build\Release\PadreTerminal.exe, extension\lite-main.js, README.md, cookies.example.json -Destination $d
           Copy-Item -Path extension, edge-app -Destination $d -Recurse
 
       - name: Build MSI (WiX 5.0.2)

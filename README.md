@@ -1,97 +1,71 @@
-# Padre Terminal 1.2
+# PadreTerminal
 
-`trade.padre.gg` için 2 çekirdek / 4 GB'lık makinelere göre ayarlanmış hafif kurulum.
+Windows x64 native wrapper for `https://trade.padre.gg/`, implemented with C++20, Win32 and Microsoft Edge WebView2.
 
-## Hangisini kullanacaksın?
+## Contents
 
-| Giriş yöntemin | Kullan |
-|---|---|
-| Google | `PadreTerminal.exe` (Google girişini uygulama içindeki popup'ta tamamlar) |
-| Phantom, MetaMask | `edge-app\PadreEdge.cmd` (gerçek Edge, ayrı profil) |
-| Telegram | `PadreTerminal.exe` ya da MSI |
+- **Default mode:** preserves the Padre page's appearance and trading/API/WebSocket/auth flows; suppresses only the telemetry endpoints classified in `src/logic.h` and the final WebView2 request handler.
+- **Optional `/trenches` optimizer:** static Cloudflare thumbnails, visual-effect reduction, optional Twitter/chart preload/thumbnail handling, bar layout changes and WebSocket batching. All are opt-in via command-line flags.
+- **Diagnostics:** native WebView2 process sampling, CDP metrics/events, optional Network/WS counters, in-page profiler, JSON dumps and Chrome trace output.
+- **Cookie/localStorage import:** accepts Netscape `cookies.txt` or JSON `cookies.json`. Keep real credential files private; they are excluded from Git by `.gitignore`.
 
-Google girişini `PadreTerminal.exe` uygulama içindeki popup'ta tamamlar. Phantom/MetaMask tarayıcı eklentisi
-istediği için bunları `PadreEdge.cmd` profiline kur; yalnızca resmî eklentiyi kullan.
+## Build
 
-## GitHub Actions ile derleme
+Requirements: Windows 10/11 x64, Visual Studio 2022 C++ workload, CMake 3.20+, and the Microsoft Edge WebView2 Evergreen Runtime.
 
-1. Bu klasörün **içindekileri** (`.github` dahil) private bir reponun köküne, `main` dalına yükle.
-2. Actions → **Build Padre Terminal (Windows x64)** → Run workflow (`main`'e her push'ta da çalışır).
-3. `PadreTerminal-Windows-x64` artifact'ını indir: `PadreTerminal-portable\` klasörü ve `PadreTerminal-x64.msi`.
-   MSI yalnızca uygulamayı (Telegram yolu) kurar.
-4. İndirdiğin zip'i **açmadan önce**: sağ tık → Özellikler → "Engellemeyi kaldır".
+Run from a Visual Studio Developer PowerShell:
 
-## Cookie dosyası
-
-`PadreTerminal.exe` ile **aynı klasörde** `cookies.txt` veya `cookies.json` varsa uygulama açılışta bu
-cookie'leri WebView2 oturumuna ekler. `cookies.txt` Netscape biçimini, JSON ise aşağıdaki yapıyı kabul eder:
-
-Otomatik arama çalışmazsa `cookies.txt` veya `.json` dosyasını **PadreTerminal.exe'nin üzerine sürükleyip
-bırakın**. Uygulama dosya yolunu kullanır ve cookie'leri WebView2 profilinde kalıcı olarak kaydeder.
-
-```json
-{
-  "cookies": [
-    {
-      "domain": "trade.padre.gg",
-      "name": "terminal-signedIn",
-      "value": "1",
-      "path": "/",
-      "secure": true,
-      "httpOnly": false,
-      "session": false,
-      "expirationDate": 1829928438,
-      "sameSite": "lax"
-    }
-  ]
-}
+```powershell
+.\build-windows.ps1
 ```
 
-Cookie değerleri loglara yazılmaz. Dosya bulunamazsa normal oturum açılır.
+The script downloads the pinned WebView2 SDK NuGet package, configures CMake, builds the application and runs CTest. The same steps run in `.github/workflows/windows.yml`; pushing a `v*` tag builds a ZIP and attaches it to a GitHub Release.
 
-JSON dosyasındaki `localStorage` nesnesi de uygulama içindeki `trade.padre.gg` origin'ine
-uygulama script'leri çalışmadan önce yazılır. Böylece Firebase SDK, kaydedilmiş `firebase:authUser`
-bilgisindeki refresh token'ı kullanarak access token'ı yenileyebilir.
+## Run
 
-## Edge yolu
+```powershell
+# Normal mode: telemetry suppression enabled, original page experience retained
+.\PadreTerminal.exe
 
-- `edge-app\PadreEdge.cmd` dosyasını çalıştır. Masaüstü kısayolu: sağ tık → Daha fazla seçenek göster → Gönder → Masaüstü.
-- Takılma/yavaşlık olursa: Padre pencerelerini kapat, `PadreEdge.cmd eco` ile aç.
-- İsteğe bağlı performans eklentisi (bir kere): `PadreEdge-EXTENSIONS.cmd` → Geliştirici modu →
-  "Paketlenmemiş öğe yükle" → `extension\` klasörü. Bu klasörü sonradan taşıma ya da silme.
+# Full diagnostics (DevTools + profiler + Network/WS counters)
+.\PadreTerminal.exe --debug-all
 
-## Uygulama anahtarları (`PadreTerminal.exe`)
+# Start a Chrome trace automatically
+.\PadreTerminal.exe --debug-all --trace
 
-| Anahtar | Ne zaman |
-|---|---|
-| `--safe` | Sorun ayıklama: bayrak, sayfa yaması ve istek engelleme yok |
-| `--no-eco` | Takılma/yavaşlık olursa (EcoQoS kısıtlaması kapalı) |
-| `--devtools` | F12 açık |
-| `--allow-host=a.com,b.com` | Giriş penceresi engellenirse (engellenen adres log'da yazar) |
-| `--extra-args=--js-flags=--max-old-space-size=512` | Sayfa sürekli çökerse |
+# Turn on the optional /trenches optimizer bundle
+.\PadreTerminal.exe --trenches-opt
 
-Log: `%LOCALAPPDATA%\PadreTerminal\log.txt`
+# Optimizer + diagnostics
+.\PadreTerminal.exe --trenches-opt --debug-all --trace
 
-## Smart App Control
+# Disable telemetry suppression temporarily for A/B comparison
+.\PadreTerminal.exe --no-block-telemetry
 
-`PadreTerminal.exe` ve MSI imzasız: SAC "zorlama" modundaysa engellenir. O durumda Edge yolunu kullan.
-`.cmd` de engellenirse kısayolu elle oluştur (Masaüstü → Yeni → Kısayol); `KULLANICI` yerine kendi Windows
-kullanıcı adını yaz:
-
-```
-"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --user-data-dir="C:\Users\KULLANICI\AppData\Local\PadreEdge" --app=https://trade.padre.gg/ --js-flags=--max-old-space-size=384 --disable-background-networking --no-first-run
+# Import a specific cookie JSON/TXT file (pass the path as an extra argument)
+.\PadreTerminal.exe .\cookies.json
 ```
 
-## Bir kez kontrol et
+### Supported flags
 
-Telemetri istekleri (`frontend-logs`, `token-interactions/hover`) sahte 204 ile susturuluyor. F12 → Konsol'da
-yeni bir hata ya da eksik token önizlemesi görürsen, uygulamada `--safe` ile, Edge'de eklentiyi kapatıp karşılaştır.
+`--safe`, `--devtools`, `--no-eco`, `--keep-smartscreen`, `--no-block-telemetry`, `--debug`, `--debug-network`, `--profile`, `--debug-all`, `--trace`, `--cdp-port=PORT`, `--max-heap=MB`, `--static-thumbs`, `--perf-css`, `--block-twitter`, `--block-chart-preload`, `--hide-bars`, `--hide-thumbs`, `--batch-ms=N`, `--trenches-opt`, `--allow-host=host1,host2` and `--extra-args="..."`.
 
-## Eski test kitinden kalanlar
+## Output and privacy
 
-- `seed-session.json` dosyan varsa (`%LOCALAPPDATA%\PadreTerminal\` ya da exe'nin yanı) **elle sil**:
-  uygulama artık onu okumuyor ve silmiyor; içinde düz metin oturum verisi var.
-- `%LOCALAPPDATA%\PadreTerminal\EBWebView-googletest`, `...\EBWebView-seed` ve `%LOCALAPPDATA%\PadreEdgeClean`
-  klasörleri silinebilir.
+Logs and profiler output are written under `%LOCALAPPDATA%\PadreTerminal\`. The diagnostic code records endpoint summaries and message types, not cookies, auth tokens or raw WebSocket payloads. Treat `cookies.txt` / `cookies.json` as passwords: do not share them or commit them.
 
-WebView2 Runtime, Edge ve ekran kartı sürücüsü güncel kalsın; donanım hızlandırma açık olsun.
+The optimizer flags are opt-in and route-scoped where stated. Verify trading, wallet, login and order flows in a test account before relying on any custom performance profile. `--safe` disables injected script and request rewriting/blocking.
+
+## Notes
+
+- The WebView2 SDK is downloaded during the build; it is not vendored in this repository.
+- The target is Windows x64. A native `.exe` is produced by the Windows workflow, not by the Linux source-validation environment.
+- WebView2 Evergreen Runtime must be installed on the target PC.
+
+## Existing Edge and MSI paths
+
+- `edge-app\PadreEdge.cmd` opens the real Edge browser with a separate profile.
+- `edge-app\PadreEdge-EXTENSIONS.cmd` opens the extension settings page for the optional
+  `extension\` folder.
+- The existing `build.yml` workflow also stages the portable folder and builds the WiX MSI.
+- `PadreTerminal.exe` and the MSI are unsigned; Smart App Control enforcement may block them.

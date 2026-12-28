@@ -1,0 +1,25 @@
+PadreTerminal validation report
+Generated: 2026-12-28
+
+Local validation (Linux host)
+- PASS: CMake configure for the portable logic-test target.
+- PASS: CMake build of logic_test.
+- PASS: CTest logic_test.
+- PASS: Direct test runner: 86 passed, 0 failed.
+- PASS: Node.js syntax check for extension/lite-main.js.
+
+Not run locally
+- Windows GUI application (PadreTerminal.exe) build and runtime test were not run.
+  This workspace is running on Linux and does not have MSVC, the Windows SDK,
+  or the Windows resource compiler required by the Win32/WebView2 application.
+- .github/workflows/windows.yml provides the Windows x64 build/test/package job.
+  It downloads the pinned Microsoft.Web.WebView2 SDK package, builds the app,
+  runs CTest, and uploads PadreTerminal-win-x64.zip. A v* tag also publishes
+  that ZIP as a GitHub Release.
+
+Important
+- This ZIP is a source/build package, not a precompiled Windows executable.
+- The project was reconstructed from the supplied implementation notes because
+  the complete original crispy-doodle-main source archive was not present among
+  the available files. Missing cookie import/parser and Windows resource files
+  are included in this reconstruction; see SOURCE_NOTES.md.

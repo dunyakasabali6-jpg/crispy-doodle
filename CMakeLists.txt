@@ -1,51 +1,48 @@
 cmake_minimum_required(VERSION 3.20)
-project(PadreTerminal LANGUAGES CXX RC)
+project(PadreTerminal LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
-# WebView2 SDK: the workflow unpacks the NuGet package into deps/webview2.
-set(WV2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/webview2/build/native")
-if(NOT EXISTS "${WV2_DIR}/include/WebView2.h")
-    message(FATAL_ERROR "Missing WebView2 SDK at ${WV2_DIR}")
+# The native WebView2 application is Windows-only; pure logic tests are portable.
+if(WIN32)
+    enable_language(RC)
+    set(WV2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/webview2/build/native")
+    if(NOT EXISTS "${WV2_DIR}/include/WebView2.h")
+        message(FATAL_ERROR "Missing WebView2 SDK at ${WV2_DIR}. Run build-windows.ps1 first.")
+    endif()
+
+    add_executable(PadreTerminal WIN32
+        src/main.cpp
+        src/cookie_import.h
+        src/debug_telemetry.h
+        src/logic.h
+        src/resource.h
+        src/app.rc
+    )
+    target_include_directories(PadreTerminal PRIVATE "${WV2_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(PadreTerminal PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        target_compile_options(PadreTerminal PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc;/utf-8>")
+    endif()
+    target_link_libraries(PadreTerminal PRIVATE
+        "${WV2_DIR}/x64/WebView2LoaderStatic.lib"
+        version advapi32 ole32 oleaut32 shlwapi dwmapi shell32 user32 gdi32 psapi
+    )
+    add_custom_command(TARGET PadreTerminal POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/extension/lite-main.js"
+                "$<TARGET_FILE_DIR:PadreTerminal>/lite-main.js"
+        COMMENT "Copying lite-main.js next to the exe")
 endif()
 
-add_executable(PadreTerminal WIN32
-    src/main.cpp
-    src/cookie_import.h
-    src/logic.h
-    src/resource.h
-    src/app.rc
-)
-target_include_directories(PadreTerminal PRIVATE "${WV2_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")   # src: rc.exe finds app.ico
-target_compile_definitions(PadreTerminal PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-if(MSVC)
-    # C++ only: rc.exe rejects these switches.
-    target_compile_options(PadreTerminal PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc;/utf-8>")
-endif()
-target_link_libraries(PadreTerminal PRIVATE
-    "${WV2_DIR}/x64/WebView2LoaderStatic.lib"
-    version
-    advapi32
-    ole32
-    oleaut32
-    shlwapi
-    dwmapi
-    shell32
-    user32
-    gdi32
-)
-
-# lite-main.js is read at run time from next to the exe (editable without rebuilding).
-add_custom_command(TARGET PadreTerminal POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/extension/lite-main.js"
-            "$<TARGET_FILE_DIR:PadreTerminal>/lite-main.js"
-    COMMENT "Copying lite-main.js next to the exe")
-
-# Pure-logic unit tests (no Windows APIs, no WebView2).
-add_executable(logic_test EXCLUDE_FROM_ALL tests/logic_test.cpp)
+# Windows-independent parser/URL/options tests (also run on CI before packaging).
+enable_testing()
+add_executable(logic_test tests/logic_test.cpp)
 if(MSVC)
     target_compile_options(logic_test PRIVATE /W4 /EHsc /utf-8)
+else()
+    target_compile_options(logic_test PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+add_test(NAME logic_test COMMAND logic_test)

@@ -1,1 +1,2 @@
-#define IDI_APP 1
+#pragma once
+#define IDI_APP 101

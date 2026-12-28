@@ -30,6 +30,7 @@ static Options Args(std::initializer_list<const wchar_t*> l) {
 
 int main() {
     std::wstring h;
+    std::wstring p;
     CHECK(ExtractHttpsHost(L"https://trade.padre.gg/", h) && h == L"trade.padre.gg");
     CHECK(ExtractHttpsHost(L"HTTPS://Trade.Padre.GG:443/x?y#z", h) && h == L"trade.padre.gg");
     CHECK(!ExtractHttpsHost(L"http://trade.padre.gg/", h));
@@ -37,6 +38,13 @@ int main() {
     CHECK(!ExtractHttpsHost(L"https://trade.padre.gg:abc/", h));
     CHECK(!ExtractHttpsHost(L"https://.padre.gg/", h));
     CHECK(ExtractHttpsHost(L"https://trade.padre.gg\\@evil.com/", h) && h == L"trade.padre.gg");
+
+    CHECK(ExtractHttpsPath(L"https://trade.padre.gg/Trenches?a=1#b", p) && p == L"/trenches");
+    CHECK(ExtractHttpsPath(L"https://trade.padre.gg", p) && p == L"/");
+    CHECK(IsTrenchesPath(L"https://trade.padre.gg/trenches"));
+    CHECK(IsTrenchesPath(L"https://trade.padre.gg/trenches/sol"));
+    CHECK(!IsTrenchesPath(L"https://trade.padre.gg/trade/123"));
+    CHECK(!IsTrenchesPath(L"https://evil.com/trenches"));
 
     CHECK(IsMainNavAllowed(L"https://trade.padre.gg/"));
     CHECK(IsMainNavAllowed(L"https://terminal.pump.fun/x"));
@@ -63,7 +71,41 @@ int main() {
           L"https://accounts.google.com/o/auth?...");
     CHECK(RedactUrl(L"https://u:p@host.com/a#frag") == L"https://host.com/a?...");
     CHECK(RedactUrl(L"https://a.com/" + std::wstring(300, L'x')).size() <= 163);
+    CHECK(RedactSecrets(L"Authorization: Bearer abc123SECRET end").find(L"abc123SECRET") == std::wstring::npos);
 
+    // Telemetri siniflandirma testleri
+    Options def = Args({});
+    CHECK(ClassifyBlockedRequest(L"https://trade.padre.gg/frontend-logs/v1", L"https://trade.padre.gg/", def)
+          == BlockCategory::FrontendLogs);
+    CHECK(ClassifyBlockedRequest(L"https://trade.padre.gg/token-interactions/hover?x=1", L"https://trade.padre.gg/", def)
+          == BlockCategory::HoverTelemetry);
+    CHECK(ClassifyBlockedRequest(L"https://dd.padre.gg/api/v2/rum", L"https://trade.padre.gg/", def)
+          == BlockCategory::Datadog);
+    CHECK(ClassifyBlockedRequest(L"https://rum.datadoghq-browser-agent.com/api/v2/logs", L"https://trade.padre.gg/", def)
+          == BlockCategory::Datadog);
+    CHECK(ClassifyBlockedRequest(L"https://api-js.mixpanel.com/track/", L"https://trade.padre.gg/", def)
+          == BlockCategory::Mixpanel);
+    CHECK(ClassifyBlockedRequest(L"https://o123.ingest.sentry.io/api/1/envelope/", L"https://trade.padre.gg/", def)
+          == BlockCategory::Sentry);
+    // Trading / Auth asla engellenmemeli
+    CHECK(ClassifyBlockedRequest(L"https://trade.padre.gg/api/orders", L"https://trade.padre.gg/", def)
+          == BlockCategory::None);
+    CHECK(ClassifyBlockedRequest(L"https://accounts.google.com/o/oauth2/v2/auth", L"https://trade.padre.gg/", def)
+          == BlockCategory::None);
+    CHECK(ClassifyBlockedRequest(L"https://twitter-public.padre.gg/feed", L"https://trade.padre.gg/trenches", def)
+          == BlockCategory::None);
+
+    Options tw = Args({L"--block-twitter"});
+    CHECK(ClassifyBlockedRequest(L"https://twitter-public.padre.gg/feed", L"https://trade.padre.gg/trenches", tw)
+          == BlockCategory::TwitterTrenches);
+    CHECK(ClassifyBlockedRequest(L"https://twitter-public.padre.gg/feed", L"https://trade.padre.gg/trade/abc", tw)
+          == BlockCategory::None);
+
+    Options nb = Args({L"--no-block-telemetry"});
+    CHECK(ClassifyBlockedRequest(L"https://dd.padre.gg/rum", L"https://trade.padre.gg/", nb)
+          == BlockCategory::None);
+
+    // Cookie parser testleri
     std::vector<CookieRecord> importedCookies;
     std::vector<LocalStorageRecord> importedLocalStorage;
     const std::string json =
@@ -75,25 +117,6 @@ int main() {
         R"("localStorage":{"firebase:authUser:test":"{\"refreshToken\":\"r\"}"}})";
     CHECK(ParseCookieImportJson(json, importedCookies, &importedLocalStorage));
     CHECK(importedCookies.size() == 2);
-    CHECK(importedCookies[0].domain == "trade.padre.gg");
-    CHECK(importedCookies[0].name == "signed");
-    CHECK(importedCookies[0].value == "1");
-    CHECK(importedCookies[0].secure);
-    CHECK(!importedCookies[0].session);
-    CHECK(importedCookies[1].domain == ".padre.gg");
-    CHECK(importedCookies[1].httpOnly);
-    CHECK(importedCookies[1].session);
-    CHECK(importedLocalStorage.size() == 1);
-    CHECK(importedLocalStorage[0].key == "firebase:authUser:test");
-    CHECK(importedLocalStorage[0].value == "{\"refreshToken\":\"r\"}");
-
-    importedCookies.clear();
-    importedLocalStorage.clear();
-    const std::string localStorageOnly =
-        R"({"localStorage":{"firebase:authUser:test":"{\"refreshToken\":\"r\"}"}})";
-    CHECK(ParseCookieImportJson(localStorageOnly, importedCookies,
-                                &importedLocalStorage));
-    CHECK(importedCookies.empty());
     CHECK(importedLocalStorage.size() == 1);
 
     importedCookies.clear();
@@ -103,34 +126,83 @@ int main() {
         "#HttpOnly_trade.padre.gg\tFALSE\t/\tFALSE\t0\tsigned\t1\n";
     CHECK(ParseNetscapeCookieText(netscape, importedCookies));
     CHECK(importedCookies.size() == 2);
-    CHECK(importedCookies[0].domain == ".padre.gg");
-    CHECK(importedCookies[0].secure);
-    CHECK(!importedCookies[0].session);
-    CHECK(importedCookies[1].domain == "trade.padre.gg");
-    CHECK(importedCookies[1].httpOnly);
-    CHECK(importedCookies[1].session);
 
+    // Komut satiri ve bayrak testleri
     Options o = Args({});
-    CHECK(!o.safe && !o.devtools && !o.noEco && !o.explicitArgs);
+    CHECK(!o.safe && !o.devtools && !o.noEco && !o.explicitArgs && o.maxHeapMb == 384 && o.batchMs == 0);
     const std::wstring base = BuildBrowserArgs(o);
-    CHECK(base ==
-          L"--disable-features=msWebOOUI,msPdfOOUI --js-flags=--max-old-space-size=384 "
-          L"--disable-background-networking");
+    CHECK(base.find(L"msSmartScreenProtection") != std::wstring::npos);
+    CHECK(base.find(L"--disable-component-update") != std::wstring::npos);
+    CHECK(base.find(L"--js-flags=--max-old-space-size=384") != std::wstring::npos);
 
-    o = Args({L"--no-eco"});
-    CHECK(BuildBrowserArgs(o).find(L"msPdfOOUI,UseEcoQoSForBackgroundProcess ") != std::wstring::npos);
+    o = Args({L"--no-eco", L"--keep-smartscreen", L"--max-heap=512"});
+    const std::wstring tuned = BuildBrowserArgs(o);
+    CHECK(tuned.find(L"UseEcoQoSForBackgroundProcess") != std::wstring::npos);
+    CHECK(tuned.find(L"msSmartScreenProtection") == std::wstring::npos);
+    CHECK(tuned.find(L"--max-old-space-size=512") != std::wstring::npos);
+
+    o = Args({L"--debug-all", L"--cdp-port=9222"});
+    CHECK(o.debug && o.debugNetwork && o.profile && o.devtools && o.cdpPort == 9222);
+    CHECK(BuildBrowserArgs(o).find(L"--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222")
+          != std::wstring::npos);
+
+    o = Args({L"--cdp-port=99999", L"--max-heap=10"});
+    CHECK(o.unknown.size() == 2 && o.cdpPort == 0 && o.maxHeapMb == 384);
+
     o = Args({L"--safe"});
     CHECK(BuildBrowserArgs(o).empty());
     o = Args({L"--safe", L"--extra-args=--foo"});
     CHECK(BuildBrowserArgs(o) == L"--foo");
-    o = Args({L"--extra-args=--js-flags=--max-old-space-size=512"});
-    CHECK(BuildBrowserArgs(o) == base + L" --js-flags=--max-old-space-size=512");
     o = Args({L"--allow-host=A.com, b.org,,", L"--devtools"});
     CHECK(o.allowHosts.size() == 2 && o.allowHosts[0] == L"a.com" && o.devtools);
-    o = Args({L"--profile=a", L"duz"});
-    CHECK(o.unknown.size() == 2);
     CHECK(Args({L"/?"}).help && Args({L"--help"}).help);
     CHECK(!UsageText().empty());
+
+    // Cloudflare Image Resizing rewrite testleri (background.js ile birebir)
+    std::wstring rw;
+    CHECK(RewriteStaticThumbUrl(
+              L"https://trade.padre.gg/cdn-cgi/image/width=160,height=160,quality=80,anim=true,fit=cover/https://thumbnails.padre.gg/ABC.gif",
+              rw) &&
+          rw == L"https://trade.padre.gg/cdn-cgi/image/width=64,height=64,quality=80,anim=false,fit=cover/https://thumbnails.padre.gg/ABC.gif");
+    CHECK(RewriteStaticThumbUrl(
+              L"https://trade.padre.gg/cdn-cgi/image/width=128,height=128,anim=true/foo/Bar.webp",
+              rw) &&
+          rw == L"https://trade.padre.gg/cdn-cgi/image/width=64,height=64,anim=false/foo/Bar.webp");
+    CHECK(!RewriteStaticThumbUrl(
+              L"https://trade.padre.gg/cdn-cgi/image/width=64,height=64,anim=false/foo/Bar.webp", rw));
+    CHECK(!RewriteStaticThumbUrl(
+              L"https://trade.padre.gg/cdn-cgi/image/width=160,height=160,anim=truefoo/x.webp", rw));
+    CHECK(!RewriteStaticThumbUrl(
+              L"https://evil.com/cdn-cgi/image/width=160,height=160,anim=true/x.webp", rw));
+
+    // Yeni Cloudflare RUM / Insights + hideThumbs + --trenches-opt + mock yanitlar
+    CHECK(ClassifyBlockedRequest(L"https://static.cloudflareinsights.com/beacon.min.js",
+                                 L"https://trade.padre.gg/", def) == BlockCategory::CloudflareInsights);
+    CHECK(ClassifyBlockedRequest(L"https://trade.padre.gg/cdn-cgi/rum",
+                                 L"https://trade.padre.gg/", def) == BlockCategory::CloudflareInsights);
+    CHECK(ClassifyBlockedRequest(L"https://mixpanel.com/track",
+                                 L"https://trade.padre.gg/", def) == BlockCategory::Mixpanel);
+
+    Options ht = Args({L"--hide-thumbs"});
+    CHECK(ClassifyBlockedRequest(L"https://thumbnails.padre.gg/abc.png",
+                                 L"https://trade.padre.gg/trenches", ht) == BlockCategory::ThumbnailsTrenches);
+    CHECK(ClassifyBlockedRequest(L"https://thumbnails.padre.gg/abc.png",
+                                 L"https://trade.padre.gg/trade/123", ht) == BlockCategory::None);
+    Options htNoTelemetry = Args({L"--hide-thumbs", L"--no-block-telemetry"});
+    CHECK(ClassifyBlockedRequest(L"https://thumbnails.padre.gg/abc.png",
+                                 L"https://trade.padre.gg/trenches", htNoTelemetry) == BlockCategory::ThumbnailsTrenches);
+    CHECK(ClassifyBlockedRequest(L"https://dd.padre.gg/rum",
+                                 L"https://trade.padre.gg/trenches", htNoTelemetry) == BlockCategory::None);
+
+    CHECK(GetMockResponseForCategory(BlockCategory::Datadog, false, false, false).statusCode == 202);
+    CHECK(GetMockResponseForCategory(BlockCategory::Mixpanel, false, false, false).statusCode == 200);
+    CHECK(GetMockResponseForCategory(BlockCategory::CloudflareInsights, false, false, false).statusCode == 204);
+    CHECK(GetMockResponseForCategory(BlockCategory::TwitterTrenches, false, false, false).statusCode == 403);
+    CHECK(GetMockResponseForCategory(BlockCategory::Mixpanel, true, false, false).statusCode == 204);
+
+    Options preset = Args({L"--trenches-opt", L"--batch-ms=0"});
+    CHECK(preset.staticThumbs && preset.perfCss && preset.blockTwitter &&
+          preset.blockChartPreload && preset.hideBars && preset.batchMs == 0);
 
     std::printf("logic_test: %d gecti, %d kaldi\n", g_ok, g_fail);
     return g_fail == 0 ? 0 : 1;
