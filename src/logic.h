@@ -547,6 +547,52 @@ inline std::wstring BuildBrowserArgs(const Options& o) {
     return a;
 }
 
+inline std::wstring BuildControlPanelArgs(const Options& o) {
+    std::wstring a;
+    auto add = [&a](const std::wstring& arg) {
+        if (!a.empty()) a += L" ";
+        a += arg;
+    };
+
+    if (o.safe) add(L"--safe");
+    if (o.devtools) add(L"--devtools");
+    if (o.noEco) add(L"--no-eco");
+    if (o.keepSmartScreen) add(L"--keep-smartscreen");
+    if (o.noBlockTelemetry) add(L"--no-block-telemetry");
+
+    if (o.debugAll) {
+        add(L"--debug-all");
+    } else {
+        if (o.debug) add(L"--debug");
+        if (o.debugNetwork) add(L"--debug-network");
+        if (o.profile) add(L"--profile");
+        if (o.trace) add(L"--trace");
+    }
+
+    if (o.staticThumbs) add(L"--static-thumbs");
+    if (o.perfCss) add(L"--perf-css");
+    if (o.blockTwitter) add(L"--block-twitter");
+    if (o.blockChartPreload) add(L"--block-chart-preload");
+    if (o.hideBars) add(L"--hide-bars");
+    if (o.hideThumbs) add(L"--hide-thumbs");
+    if (o.batchMs > 0) add(L"--batch-ms=" + std::to_wstring(o.batchMs));
+
+    if (o.maxHeapMb != 384) add(L"--max-heap=" + std::to_wstring(o.maxHeapMb));
+    if (o.cdpPort > 0) add(L"--cdp-port=" + std::to_wstring(o.cdpPort));
+
+    if (!o.allowHosts.empty()) {
+        std::wstring hosts;
+        for (const auto& host : o.allowHosts) {
+            if (!hosts.empty()) hosts += L",";
+            hosts += host;
+        }
+        add(L"--allow-host=" + hosts);
+    }
+    const std::wstring extra = Trim(o.extraArgs);
+    if (!extra.empty()) add(L"--extra-args=\"" + extra + L"\"");
+    return a;
+}
+
 inline std::wstring UsageText() {
     return
         L"PadreTerminal.exe [anahtarlar]\n\n"
@@ -577,7 +623,8 @@ inline std::wstring UsageText() {
         L"  --hide-thumbs           thumbnails.padre.gg engelle + gizle\n"
         L"  --batch-ms=MS           WS mesaj paketleme (0 = kapalı)\n\n"
         L"Kısayollar: Ctrl+Shift+M (Task Mgr), Ctrl+Shift+E (JSON+Profiler dump),\n"
-        L"            Ctrl+Shift+T (Trace aç/kapat), Ctrl+Shift+G (GC)\n"
+        L"            Ctrl+Shift+T (Trace aç/kapat), Ctrl+Shift+G (GC),\n"
+        L"            Ctrl+Shift+Up (Kontrol Paneli)\n"
         L"Log/Döküm:  %LOCALAPPDATA%\\PadreTerminal\\";
 }
 

@@ -50,6 +50,11 @@ The script downloads the pinned WebView2 SDK NuGet package, configures CMake, bu
 
 `--safe`, `--devtools`, `--no-eco`, `--keep-smartscreen`, `--no-block-telemetry`, `--debug`, `--debug-network`, `--profile`, `--debug-all`, `--trace`, `--cdp-port=PORT`, `--max-heap=MB`, `--static-thumbs`, `--perf-css`, `--block-twitter`, `--block-chart-preload`, `--hide-bars`, `--hide-thumbs`, `--batch-ms=N`, `--trenches-opt`, `--allow-host=host1,host2` and `--extra-args="..."`.
 
+Press `Ctrl+Shift+Up` in the main application window to open the control panel. It
+shows the current mode and lets you change all supported startup flags. Choosing
+**Uygula ve yeniden baslat** closes the current process and starts a new one with the
+selected options.
+
 ## Output and privacy
 
 Logs and profiler output are written under `%LOCALAPPDATA%\PadreTerminal\`. The diagnostic code records endpoint summaries and message types, not cookies, auth tokens or raw WebSocket payloads. Treat `cookies.txt` / `cookies.json` as passwords: do not share them or commit them.

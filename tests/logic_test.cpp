@@ -145,6 +145,18 @@ int main() {
     CHECK(o.debug && o.debugNetwork && o.profile && o.devtools && o.cdpPort == 9222);
     CHECK(BuildBrowserArgs(o).find(L"--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222")
           != std::wstring::npos);
+    o.staticThumbs = true;
+    o.perfCss = true;
+    o.batchMs = 250;
+    o.noBlockTelemetry = true;
+    o.allowHosts = {L"example.com"};
+    const std::wstring panelArgs = BuildControlPanelArgs(o);
+    CHECK(panelArgs.find(L"--debug-all") != std::wstring::npos);
+    CHECK(panelArgs.find(L"--no-block-telemetry") != std::wstring::npos);
+    CHECK(panelArgs.find(L"--static-thumbs") != std::wstring::npos);
+    CHECK(panelArgs.find(L"--batch-ms=250") != std::wstring::npos);
+    CHECK(panelArgs.find(L"--cdp-port=9222") != std::wstring::npos);
+    CHECK(panelArgs.find(L"--allow-host=example.com") != std::wstring::npos);
 
     o = Args({L"--cdp-port=99999", L"--max-heap=10"});
     CHECK(o.unknown.size() == 2 && o.cdpPort == 0 && o.maxHeapMb == 384);

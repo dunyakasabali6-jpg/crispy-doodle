@@ -38,6 +38,7 @@ namespace {
 constexpr wchar_t kAppTitle[] = L"Padre Terminal";
 constexpr wchar_t kMainClass[] = L"PadreTerminalMainWnd";
 constexpr wchar_t kPopupClass[] = L"PadreTerminalPopupWnd";
+constexpr wchar_t kPanelClass[] = L"PadreTerminalControlPanel";
 constexpr wchar_t kStartUrl[] = L"https://trade.padre.gg/";
 constexpr wchar_t kMutexName[] = L"Local\\PadreTerminalWrapper_SingleInstance_v1";
 
@@ -61,11 +62,15 @@ ComPtr<ICoreWebView2Controller> g_mainController;
 ComPtr<ICoreWebView2> g_mainWebView;
 std::vector<std::unique_ptr<PopupWindow>> g_popups;
 bool g_minimized = false;
+HWND g_panelHwnd = nullptr;
 
 constexpr UINT kMsgBrowserGone = WM_APP + 2;
 constexpr UINT kMsgCrashLoop = WM_APP + 3;
 constexpr UINT_PTR kTimerTelemetry = 1;
 constexpr ULONG kCookieDropData = 0x50414443; // "PADC"
+
+LRESULT CALLBACK PanelWndProc(HWND, UINT, WPARAM, LPARAM);
+void OpenControlPanel();
 
 using padre::ToLower;
 
@@ -510,6 +515,10 @@ void AttachDiagnosticHotkeys(ICoreWebView2Controller* ctrl) {
                 if (!ctrlDown || !shiftDown) return S_OK;
 
                 switch (vk) {
+                case VK_UP:
+                    OpenControlPanel();
+                    args->put_Handled(TRUE);
+                    break;
                 case 'M':
                     g_telemetry.OpenTaskManager();
                     args->put_Handled(TRUE);
@@ -949,6 +958,238 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 }
 
+enum PanelControlId {
+    kPanelSafe = 1001,
+    kPanelTelemetry,
+    kPanelDebugAll,
+    kPanelDebugNetwork,
+    kPanelProfile,
+    kPanelTrace,
+    kPanelDevtools,
+    kPanelNoEco,
+    kPanelKeepSmartScreen,
+    kPanelStaticThumbs,
+    kPanelPerfCss,
+    kPanelBlockTwitter,
+    kPanelBlockChart,
+    kPanelHideBars,
+    kPanelHideThumbs,
+    kPanelBatchWs,
+    kPanelMaxHeapEdit,
+    kPanelCdpPortEdit,
+    kPanelBatchMsEdit,
+    kPanelApply = 1101,
+    kPanelClose,
+};
+
+HWND AddPanelControl(HWND parent, const wchar_t* className, const wchar_t* text,
+                     DWORD style, int id, int x, int y, int w, int h) {
+    return CreateWindowExW(
+        0, className, text, style | WS_CHILD | WS_VISIBLE,
+        x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        GetModuleHandleW(nullptr), nullptr);
+}
+
+void SetPanelCheck(HWND parent, int id, bool checked) {
+    SendMessageW(GetDlgItem(parent, id), BM_SETCHECK,
+                 checked ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+bool PanelCheck(int id) {
+    return IsDlgButtonChecked(g_panelHwnd, id) == BST_CHECKED;
+}
+
+std::wstring PanelEditText(int id) {
+    wchar_t text[32]{};
+    GetDlgItemTextW(g_panelHwnd, id, text,
+                    static_cast<int>(sizeof(text) / sizeof(text[0])));
+    return text;
+}
+
+int PanelEditInt(int id, int fallback) {
+    const std::wstring text = PanelEditText(id);
+    int value = 0;
+    if (!padre::ParseStrictInt(text, value)) return fallback;
+    return value;
+}
+
+std::wstring BuildPanelStatusText() {
+    std::wstring status = L"Durum: ";
+    if (g_opt.safe) status += L"SAFE";
+    else if (g_opt.debugAll) status += L"DEBUG-ALL";
+    else if (g_opt.debug) status += L"DEBUG";
+    else status += L"NORMAL";
+    if (!g_opt.noBlockTelemetry) status += L" | Telemetri";
+    if (g_opt.staticThumbs || g_opt.perfCss || g_opt.blockTwitter ||
+        g_opt.blockChartPreload || g_opt.hideBars || g_opt.hideThumbs ||
+        g_opt.batchMs > 0) {
+        status += L" | /trenches optimizasyon";
+    }
+    return status;
+}
+
+void RestartWithPanelArgs(const std::wstring& args) {
+    wchar_t exePath[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
+        MessageBoxW(g_panelHwnd, L"Exe yolu alınamadı.", kAppTitle, MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    std::wstring command = L"cmd.exe /d /c \"timeout /t 1 /nobreak >nul & start \"\" \"";
+    command += exePath;
+    command += L"\" ";
+    command += args;
+    command += L"\"";
+
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        MessageBoxW(g_panelHwnd, L"Uygulama yeniden başlatılamadı.",
+                    kAppTitle, MB_OK | MB_ICONERROR);
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (g_panelHwnd) DestroyWindow(g_panelHwnd);
+    if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_CLOSE, 0, 0);
+}
+
+void ApplyPanelAndRestart() {
+    padre::Options panel = g_opt;
+    panel.safe = PanelCheck(kPanelSafe);
+    panel.noBlockTelemetry = !PanelCheck(kPanelTelemetry);
+    panel.debugAll = PanelCheck(kPanelDebugAll);
+    panel.debugNetwork = PanelCheck(kPanelDebugNetwork);
+    panel.profile = PanelCheck(kPanelProfile);
+    panel.trace = PanelCheck(kPanelTrace);
+    panel.devtools = PanelCheck(kPanelDevtools);
+    panel.noEco = PanelCheck(kPanelNoEco);
+    panel.keepSmartScreen = PanelCheck(kPanelKeepSmartScreen);
+    panel.staticThumbs = PanelCheck(kPanelStaticThumbs);
+    panel.perfCss = PanelCheck(kPanelPerfCss);
+    panel.blockTwitter = PanelCheck(kPanelBlockTwitter);
+    panel.blockChartPreload = PanelCheck(kPanelBlockChart);
+    panel.hideBars = PanelCheck(kPanelHideBars);
+    panel.hideThumbs = PanelCheck(kPanelHideThumbs);
+
+    panel.debug = panel.debugAll || panel.debugNetwork || panel.profile || panel.trace;
+    panel.maxHeapMb = PanelEditInt(kPanelMaxHeapEdit, panel.maxHeapMb);
+    panel.cdpPort = PanelEditInt(kPanelCdpPortEdit, 0);
+    panel.batchMs = PanelCheck(kPanelBatchWs)
+        ? PanelEditInt(kPanelBatchMsEdit, 250)
+        : 0;
+    if (panel.maxHeapMb < 128 || panel.maxHeapMb > 4096) panel.maxHeapMb = 384;
+    if (panel.cdpPort < 0 || panel.cdpPort > 65535) panel.cdpPort = 0;
+    if (panel.batchMs < 0 || panel.batchMs > 2000) panel.batchMs = 250;
+
+    const std::wstring args = padre::BuildControlPanelArgs(panel);
+    RestartWithPanelArgs(args);
+}
+
+LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        ApplyDarkTitleBar(hwnd);
+        AddPanelControl(hwnd, L"STATIC", L"Padre Terminal - Kontrol Paneli",
+                        SS_LEFT, 0, 20, 15, 500, 24);
+        AddPanelControl(hwnd, L"STATIC", BuildPanelStatusText().c_str(),
+                        SS_LEFT, 0, 20, 42, 500, 20);
+
+        const int left = 20;
+        const int right = 285;
+        int y = 78;
+        const wchar_t* labels[] = {
+            L"Safe mode", L"Telemetri engelle", L"Debug all", L"Network debug",
+            L"Profile", L"Trace", L"DevTools", L"No Eco",
+            L"Keep SmartScreen", L"Static thumbs", L"Perf CSS", L"Block Twitter",
+            L"Block chart preload", L"Hide bars", L"Hide thumbnails", L"Batch WebSocket",
+        };
+        const int ids[] = {
+            kPanelSafe, kPanelTelemetry, kPanelDebugAll, kPanelDebugNetwork,
+            kPanelProfile, kPanelTrace, kPanelDevtools, kPanelNoEco,
+            kPanelKeepSmartScreen, kPanelStaticThumbs, kPanelPerfCss, kPanelBlockTwitter,
+            kPanelBlockChart, kPanelHideBars, kPanelHideThumbs, kPanelBatchWs,
+        };
+        for (int i = 0; i < 16; ++i) {
+            const int x = (i < 8) ? left : right;
+            const int row = (i < 8) ? i : i - 8;
+            AddPanelControl(hwnd, L"BUTTON", labels[i],
+                            BS_AUTOCHECKBOX, ids[i], x, y + row * 32, 245, 24);
+        }
+
+        AddPanelControl(hwnd, L"STATIC", L"Max heap (MB)",
+                        SS_LEFT, 0, 20, 350, 120, 20);
+        AddPanelControl(hwnd, L"EDIT", std::to_wstring(g_opt.maxHeapMb).c_str(),
+                        ES_AUTOHSCROLL | WS_BORDER, kPanelMaxHeapEdit, 145, 346, 80, 24);
+        AddPanelControl(hwnd, L"STATIC", L"CDP port (0 = kapalı)",
+                        SS_LEFT, 0, 245, 350, 150, 20);
+        AddPanelControl(hwnd, L"EDIT", std::to_wstring(g_opt.cdpPort).c_str(),
+                        ES_AUTOHSCROLL | WS_BORDER, kPanelCdpPortEdit, 395, 346, 80, 24);
+        AddPanelControl(hwnd, L"STATIC", L"Batch ms",
+                        SS_LEFT, 0, 20, 392, 120, 20);
+        AddPanelControl(hwnd, L"EDIT", std::to_wstring(g_opt.batchMs > 0 ? g_opt.batchMs : 250).c_str(),
+                        ES_AUTOHSCROLL | WS_BORDER, kPanelBatchMsEdit, 145, 388, 80, 24);
+
+        AddPanelControl(hwnd, L"BUTTON", L"Uygula ve yeniden baslat",
+                        BS_PUSHBUTTON, kPanelApply, 20, 445, 220, 34);
+        AddPanelControl(hwnd, L"BUTTON", L"Kapat",
+                        BS_PUSHBUTTON, kPanelClose, 260, 445, 110, 34);
+
+        SetPanelCheck(hwnd, kPanelSafe, g_opt.safe);
+        SetPanelCheck(hwnd, kPanelTelemetry, !g_opt.noBlockTelemetry);
+        SetPanelCheck(hwnd, kPanelDebugAll, g_opt.debugAll);
+        SetPanelCheck(hwnd, kPanelDebugNetwork, g_opt.debugNetwork);
+        SetPanelCheck(hwnd, kPanelProfile, g_opt.profile);
+        SetPanelCheck(hwnd, kPanelTrace, g_opt.trace);
+        SetPanelCheck(hwnd, kPanelDevtools, g_opt.devtools);
+        SetPanelCheck(hwnd, kPanelNoEco, g_opt.noEco);
+        SetPanelCheck(hwnd, kPanelKeepSmartScreen, g_opt.keepSmartScreen);
+        SetPanelCheck(hwnd, kPanelStaticThumbs, g_opt.staticThumbs);
+        SetPanelCheck(hwnd, kPanelPerfCss, g_opt.perfCss);
+        SetPanelCheck(hwnd, kPanelBlockTwitter, g_opt.blockTwitter);
+        SetPanelCheck(hwnd, kPanelBlockChart, g_opt.blockChartPreload);
+        SetPanelCheck(hwnd, kPanelHideBars, g_opt.hideBars);
+        SetPanelCheck(hwnd, kPanelHideThumbs, g_opt.hideThumbs);
+        SetPanelCheck(hwnd, kPanelBatchWs, g_opt.batchMs > 0);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (HIWORD(wParam) == BN_CLICKED) {
+            if (LOWORD(wParam) == kPanelApply) ApplyPanelAndRestart();
+            else if (LOWORD(wParam) == kPanelClose) DestroyWindow(hwnd);
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) DestroyWindow(hwnd);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_panelHwnd == hwnd) g_panelHwnd = nullptr;
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+void OpenControlPanel() {
+    if (g_panelHwnd) {
+        ShowWindow(g_panelHwnd, SW_RESTORE);
+        SetForegroundWindow(g_panelHwnd);
+        return;
+    }
+    g_panelHwnd = CreateWindowExW(
+        WS_EX_TOPMOST, kPanelClass, L"Padre Terminal - Kontrol Paneli",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, 560, 545,
+        g_mainHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_panelHwnd) return;
+    ShowWindow(g_panelHwnd, SW_SHOW);
+    UpdateWindow(g_panelHwnd);
+}
+
 LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -1227,6 +1468,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     popupWc.hbrBackground = bgBrush;
     popupWc.lpszClassName = kPopupClass;
     RegisterClassExW(&popupWc);
+
+    WNDCLASSEXW panelWc{ sizeof(panelWc) };
+    panelWc.style = CS_HREDRAW | CS_VREDRAW;
+    panelWc.lpfnWndProc = PanelWndProc;
+    panelWc.hInstance = hInstance;
+    panelWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    panelWc.hbrBackground = bgBrush;
+    panelWc.lpszClassName = kPanelClass;
+    RegisterClassExW(&panelWc);
 
     const SavedWindow saved = LoadWindowState();
     g_savedZoom = saved.zoom;
