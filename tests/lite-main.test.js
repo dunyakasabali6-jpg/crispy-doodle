@@ -1,4 +1,4 @@
-// lite-main.js testleri (sahte tarayici ortami).
+// lite-main.js tests (fake browser environment).
 'use strict';
 
 const vm = require('vm');
@@ -6,7 +6,17 @@ const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 
-const SRC = fs.readFileSync(path.join(__dirname, '..', 'extension', 'lite-main.js'), 'utf8');
+const SRC = fs.readFileSync(path.join(__dirname, '..', 'src', 'web', 'lite-main.js'), 'utf8');
+
+// The rules are read from logic.h, the single place they are defined.
+const RULES = [...fs.readFileSync(path.join(__dirname, '..', 'src', 'logic.h'), 'utf8')
+  .matchAll(/\{ L"([^"]+)", (true|false), L"([^"]*)", PathMatch::(\w+), BlockCategory::(\w+) \}/g)]
+  .map(([, h, s, p, m, c]) => ({
+    h, s: s === 'true', p, m: ['Any', 'Exact', 'Segment', 'Prefix'].indexOf(m), c,
+    status: c === 'Datadog' ? 202 : c === 'Mixpanel' ? 200 : 204,
+    body: c === 'Mixpanel' ? '1' : '',
+    ct: c === 'Datadog' || c === 'Mixpanel' ? 'text/plain' : ''
+  }));
 
 function makeEnv({ host = 'trade.padre.gg', pathname = '/', isTop = true, opt = {} } = {}) {
   const state = {
@@ -131,7 +141,7 @@ function makeEnv({ host = 'trade.padre.gg', pathname = '/', isTop = true, opt = 
     clearInterval() {},
     addEventListener() {},
     removeEventListener() {},
-    __PADRE_OPT__: opt
+    __PADRE_OPT__: Object.assign({ blockRules: RULES }, opt)
   });
   win.top = isTop ? win : {};
   vm.createContext(win);
@@ -156,7 +166,7 @@ function makeEnv({ host = 'trade.padre.gg', pathname = '/', isTop = true, opt = 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
-test('kapi: diger host ve alt cerceveler degismez', () => {
+test('gate: other hosts and subframes are untouched', () => {
   const cases = [
     { host: 'accounts.google.com' },
     { host: 'trade.padre.gg.evil.com' },
@@ -172,7 +182,7 @@ test('kapi: diger host ve alt cerceveler degismez', () => {
   }
 });
 
-test('perf-css istege bagli ve cift enjeksiyon korumali', () => {
+test('perf-css is optional and guarded against double injection', () => {
   const e = makeEnv({
     host: 'terminal.pump.fun',
     pathname: '/trenches',
@@ -189,7 +199,7 @@ test('perf-css istege bagli ve cift enjeksiyon korumali', () => {
   assert.strictEqual(e.win.document.documentElement.attrs['data-po-perf'], true);
 });
 
-test('telemetri fetch / sendBeacon / XHR sahte yanit verir', async () => {
+test('telemetry fetch / sendBeacon / XHR return mock responses', async () => {
   const e = makeEnv();
   e.run();
   assert.strictEqual((await e.win.fetch('https://trade.padre.gg/frontend-logs/a')).status, 204);
@@ -210,7 +220,7 @@ test('telemetri fetch / sendBeacon / XHR sahte yanit verir', async () => {
   assert.strictEqual(e.state.xhrSent.join(), '/api/quote');
 });
 
-test('static thumbs yalnizca /trenches rotasinda yeniden yazilir', () => {
+test('static thumbs are rewritten on /trenches only', () => {
   const e = makeEnv({ pathname: '/trenches', opt: { staticThumbs: true } });
   e.run();
   const img = new e.win.HTMLImageElement();
@@ -228,6 +238,61 @@ test('static thumbs yalnizca /trenches rotasinda yeniden yazilir', () => {
   assert.strictEqual(outsideImg.attrs.src, original);
 });
 
+test('the page WebSocket is never wrapped', () => {
+  const e = makeEnv({ pathname: '/trenches', opt: { perfCss: true, hideBars: true } });
+  class FakeWS {}
+  e.win.WebSocket = FakeWS;
+  e.run();
+  assert.strictEqual(e.win.WebSocket, FakeWS);
+});
+
+test('blocked requests are listed only while recording, without query strings', async () => {
+  const e = makeEnv();
+  e.run();
+  await e.win.fetch('https://dd.padre.gg/api/v2/rum?token=abc');
+  assert.strictEqual(e.win.__PADRE_BLOCKED__().length, 0);
+  e.win.__PADRE_REC__ = true;
+  await e.win.fetch('https://dd.padre.gg/api/v2/rum?token=abc');
+  const log = e.win.__PADRE_BLOCKED__();
+  assert.strictEqual(log.length, 1);
+  assert.strictEqual(log[0].url, 'https://dd.padre.gg/api/v2/rum');
+  assert.strictEqual(e.win.__PADRE_BLOCKED__().length, 0);
+});
+
+// recorder.js run against a fake page: drain returns the counted numbers, stop cleans up.
+test('recorder.js drains numbers and removes itself', () => {
+  const observers = {};
+  const win = {
+    location: { pathname: '/trenches' },
+    document: { hidden: false, getElementsByTagName: () => ({ length: 42 }) },
+    performance: { now: () => 1000 },
+    requestAnimationFrame: () => 1,
+    setTimeout: () => 1,
+    PerformanceObserver: class {
+      constructor(fn) { this.fn = fn; }
+      observe({ type }) { observers[type] = this.fn; }
+      disconnect() {}
+    },
+    MutationObserver: class { observe() {} takeRecords() { return []; } disconnect() {} }
+  };
+  win.window = win;
+  win.top = win;
+  vm.createContext(win);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'web', 'recorder.js'), 'utf8'), win);
+  assert.strictEqual(win.__PADRE_REC__, true);
+  observers.longtask({ getEntries: () => [{ duration: 70 }] });
+  observers['long-animation-frame']({ getEntries: () => [{ scripts: [{ sourceURL: 'https://a/b.js?x=1', duration: 60 }] }] });
+  const n = win.__PR.drain();
+  assert.strictEqual(n.longTasks, 1);
+  assert.strictEqual(n.nodes, 42);
+  assert.strictEqual(n.path, '/trenches');
+  assert.strictEqual(n.scripts['https://a/b.js?x=1'], 60);
+  assert.strictEqual(win.__PR.drain().longTasks, 0);
+  win.__PR.stop();
+  assert.strictEqual(win.__PR, undefined);
+  assert.strictEqual(win.__PADRE_REC__, false);
+});
+
 (async () => {
   let fail = 0;
   for (const t of tests) {
@@ -239,6 +304,6 @@ test('static thumbs yalnizca /trenches rotasinda yeniden yazilir', () => {
       console.log('  FAIL ' + t.name + '\n       ' + err.message);
     }
   }
-  console.log('\nlite-main.test: ' + (tests.length - fail) + ' gecti, ' + fail + ' kaldi');
+  console.log('\nlite-main.test: ' + (tests.length - fail) + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })();

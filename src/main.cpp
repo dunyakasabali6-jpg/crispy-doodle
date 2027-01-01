@@ -1,7 +1,8 @@
-// Padre Terminal - Win32 C++20 + WebView2 kabugu (2 cekirdek / 4 GB makine icin).
-// Telegram ve Google girisi icindir; Google popup icinde tamamlanir.
-// Saf mantik logic.h'de; izleme/CDP debug_telemetry.h'de; sayfa script'i exe yanindaki lite-main.js'tir.
-// Log & dokumler: %LOCALAPPDATA%\\PadreTerminal\\
+// Padre Terminal - Win32 C++20 + WebView2 shell (for a 2-core / 4 GB machine).
+// Sign-in is by cookie import only; Google, Telegram and Turnkey login windows are blocked.
+// Pure logic: logic.h; recording: capture.h + recorder.h + report.h.
+// Page scripts next to the exe: lite-main.js, recorder.js; control panel: panel.html.
+// Log: %LOCALAPPDATA%/PadreTerminal/log.txt; recordings: Desktop/PadreTerminal-<time>/.
 
 #include <windows.h>
 #include <commctrl.h>
@@ -15,10 +16,11 @@
 
 #include "logic.h"
 #include "cookie_import.h"
-#include "debug_telemetry.h"
+#include "capture.h"
 #include "resource.h"
 
 #include <algorithm>
+#include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -33,6 +35,8 @@
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Make;
+using padre::Utf8ToWide;
+using padre::WideToUtf8;
 
 namespace {
 
@@ -59,18 +63,17 @@ struct PopupWindow {
 
 HWND g_mainHwnd = nullptr;
 ComPtr<ICoreWebView2Environment> g_env;
+padre::Capture g_capture;
+int g_minutesPerTour = 3;
 ComPtr<ICoreWebView2Controller> g_mainController;
 ComPtr<ICoreWebView2> g_mainWebView;
 std::vector<std::unique_ptr<PopupWindow>> g_popups;
 bool g_minimized = false;
 HWND g_panelHwnd = nullptr;
-HWND g_panelTooltipHwnd = nullptr;
 
 constexpr UINT kMsgBrowserGone = WM_APP + 2;
 constexpr UINT kMsgCrashLoop = WM_APP + 3;
-constexpr UINT_PTR kTimerTelemetry = 1;
-constexpr UINT_PTR kPanelStatsTimer = 2;
-constexpr ULONG kCookieDropData = 0x50414443; // "PADC"
+constexpr UINT_PTR kTimerCapture = 1;
 
 LRESULT CALLBACK PanelWndProc(HWND, UINT, WPARAM, LPARAM);
 void OpenControlPanel();
@@ -78,12 +81,10 @@ void OpenControlPanel();
 using padre::ToLower;
 
 padre::Options g_opt;
-padre::DebugTelemetry g_telemetry;
 std::wstring g_currentMainUrl = kStartUrl;
-std::filesystem::path g_cookieImportPath;
 std::wstring g_localStorageScript;
 std::wstring g_baseTitle = kAppTitle;
-double g_savedZoom = 0.0;  // 0 = kayit yok
+double g_savedZoom = 0.0;  // 0 = not saved
 
 std::wstring g_logPath;
 bool g_logEnabled = false;
@@ -104,8 +105,8 @@ double ElapsedMs() {
            static_cast<double>(g_qpcFreq.QuadPart);
 }
 
-// %LOCALAPPDATA%\PadreTerminal\log.txt (UTF-8, 1 MB'ta log.old.txt'ye doner).
-// URL'ler padre::RedactUrl ile temizlenir; cookie / token icerigi ASLA yazilmaz.
+// %LOCALAPPDATA%\PadreTerminal\log.txt (UTF-8, rotates to log.old.txt at 1 MB).
+// URLs go through padre::RedactUrl; cookie and token contents are never written.
 void Log(const std::wstring& msg) {
     if (!g_logEnabled || g_logPath.empty()) return;
     SYSTEMTIME st{};
@@ -148,32 +149,6 @@ std::wstring ReadTextFileUtf8(const std::wstring& path) {
     return out;
 }
 
-std::string WideToUtf8(const std::wstring& text) {
-    if (text.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                                      nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                        out.data(), n, nullptr, nullptr);
-    return out;
-}
-
-std::wstring Utf8ToWide(const std::string& text) {
-    if (text.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(),
-                                      static_cast<int>(text.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(),
-                        static_cast<int>(text.size()), out.data(), n);
-    return out;
-}
-
-std::string JsonEscapeString(const std::string& text) {
-    return padre::telem_util::JsonEscape(text);
-}
-
 std::wstring BuildLocalStorageScript(
     const std::vector<padre::LocalStorageRecord>& entries) {
     if (entries.empty()) return {};
@@ -184,25 +159,20 @@ std::wstring BuildLocalStorageScript(
         "!location.hostname.endsWith(\".padre.gg\"))return;"
         "const entries={";
     for (const auto& entry : entries) {
-        script += JsonEscapeString(entry.key) + ":" + JsonEscapeString(entry.value) + ",";
+        script += padre::json::Dump(entry.key) + ":" + padre::json::Dump(entry.value) + ",";
     }
     script += "};for(const key in entries)localStorage.setItem(key,entries[key]);})();";
     return Utf8ToWide(script);
 }
 
 std::wstring BuildOptimizerConfigScript(const padre::Options& o) {
-    if (o.safe) return {};
     auto b = [](bool v) { return v ? L"true" : L"false"; };
     return L"window.__PADRE_OPT__={"
            L"blockTelemetry:" + std::wstring(b(!o.noBlockTelemetry)) +
            L",staticThumbs:" + b(o.staticThumbs) +
            L",perfCss:" + b(o.perfCss) +
-           L",blockTwitter:" + b(o.blockTwitter) +
-           L",blockChartPreload:" + b(o.blockChartPreload) +
            L",hideBars:" + b(o.hideBars) +
-           L",hideThumbs:" + b(o.hideThumbs) +
-           L",batchMs:" + std::to_wstring(o.batchMs) +
-           L",profiler:" + b(o.profile) +
+           L",blockRules:" + padre::BlockRulesJs() +
            L"};";
 }
 
@@ -228,41 +198,6 @@ std::wstring GetExeDir() {
     return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
 }
 
-std::filesystem::path FindCookieImportFile() {
-    const std::filesystem::path dir(GetExeDir());
-    const std::filesystem::path preferred[] = {
-        dir / L"cookies.txt",
-        dir / L"cookies.json",
-    };
-    for (const auto& path : preferred) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(path, ec)) return path;
-    }
-
-    std::vector<std::filesystem::path> jsonFiles;
-    std::error_code dirEc;
-    for (std::filesystem::directory_iterator it(dir, dirEc), end;
-         !dirEc && it != end; it.increment(dirEc)) {
-        std::error_code itemEc;
-        if (!it->is_regular_file(itemEc)) continue;
-        const std::wstring extension = padre::ToLower(it->path().extension().wstring());
-        if (extension == L".json") jsonFiles.push_back(it->path());
-    }
-    std::sort(jsonFiles.begin(), jsonFiles.end());
-    return jsonFiles.empty() ? std::filesystem::path() : jsonFiles.front();
-}
-
-std::filesystem::path FindCookieImportArg(const padre::Options& options) {
-    for (const auto& arg : options.unknown) {
-        const std::filesystem::path path(arg);
-        const std::wstring extension = padre::ToLower(path.extension().wstring());
-        if (extension != L".txt" && extension != L".json") continue;
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(path, ec)) return path;
-    }
-    return {};
-}
-
 COREWEBVIEW2_COOKIE_SAME_SITE_KIND CookieSameSite(const std::string& sameSite) {
     if (sameSite == "none" || sameSite == "no_restriction") {
         return COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE;
@@ -271,41 +206,49 @@ COREWEBVIEW2_COOKIE_SAME_SITE_KIND CookieSameSite(const std::string& sameSite) {
     return COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
 }
 
-void ImportCookiesFromPath(ICoreWebView2* webview,
-                           const std::filesystem::path& cookiePath,
-                           bool executeNow = false) {
+// Kept next to the WebView2 profile so that the panel knows about the session after a restart.
+void SaveSessionMarker(const std::wstring& names) {
+    const std::wstring path = GetAppDataDir() + L"\\session.ini";
+    WritePrivateProfileStringW(L"session", L"cookies", names.empty() ? nullptr : names.c_str(), path.c_str());
+}
+
+std::wstring LoadSessionMarker() {
+    const std::wstring path = GetAppDataDir() + L"\\session.ini";
+    std::vector<wchar_t> buf(16384);
+    GetPrivateProfileStringW(L"session", L"cookies", L"", buf.data(), static_cast<DWORD>(buf.size()), path.c_str());
+    return buf.data();
+}
+
+std::wstring ImportCookiesText(ICoreWebView2* webview, const std::wstring& text,
+                       const std::wstring& label) {
     g_localStorageScript.clear();
-    const std::wstring text = ReadTextFileUtf8(cookiePath.wstring());
     std::vector<padre::CookieRecord> cookies;
     std::vector<padre::LocalStorageRecord> localStorage;
     if (text.empty() ||
         !padre::ParseCookieImportText(WideToUtf8(text), cookies, &localStorage)) {
-        Log(L"COOKIE: dosya okunamadı veya biçim geçersiz: " + cookiePath.wstring());
-        MessageBoxW(g_mainHwnd,
-            L"Cookie dosyası okunamadı veya biçimi geçersiz.\n\n"
-            L"cookies.txt veya JSON içindeki cookies dizisini kontrol et.",
-            kAppTitle, MB_OK | MB_ICONWARNING);
-        return;
+        Log(L"COOKIE: file unreadable or format invalid: " + label);
+        return L"Could not read the file. Expected: Netscape cookies.txt, or JSON with a cookies array.";
     }
     g_localStorageScript = BuildLocalStorageScript(localStorage);
     if (cookies.empty() && localStorage.empty()) {
-        Log(L"COOKIE: dosyada cookie bulunamadı: " + cookiePath.wstring());
-        MessageBoxW(g_mainHwnd, L"Cookie dosyasında kullanılabilir cookie bulunamadı.",
-                    kAppTitle, MB_OK | MB_ICONWARNING);
-        return;
+        Log(L"COOKIE: no cookies found in file: " + label);
+        return L"No usable cookie in the file. Expected: Netscape cookies.txt, or JSON with a cookies array.";
     }
 
+    std::wstring status = L"Cookies: none. localStorage entries: " + std::to_wstring(localStorage.size()) + L".";
+    int added = 0;
     if (!cookies.empty()) {
         ComPtr<ICoreWebView2_2> webview2;
         ComPtr<ICoreWebView2CookieManager> manager;
         if (FAILED(webview->QueryInterface(IID_PPV_ARGS(&webview2))) || !webview2 ||
             FAILED(webview2->get_CookieManager(&manager)) || !manager) {
-            Log(L"COOKIE: CookieManager alınamadı");
-            MessageBoxW(g_mainHwnd, L"WebView2 cookie yöneticisi alınamadı.",
-                        kAppTitle, MB_OK | MB_ICONWARNING);
+            Log(L"COOKIE: CookieManager unavailable");
+            return L"The WebView2 cookie manager is unavailable.";
         } else {
             int imported = 0;
             int failed = 0;
+            int expired = 0;
+            const double now = static_cast<double>(std::time(nullptr));
             for (const auto& record : cookies) {
                 const std::wstring name = Utf8ToWide(record.name);
                 const std::wstring value = Utf8ToWide(record.value);
@@ -313,6 +256,11 @@ void ImportCookiesFromPath(ICoreWebView2* webview,
                 const std::wstring path = Utf8ToWide(record.path);
                 if (domain.empty() || name.empty() || path.empty()) {
                     ++failed;
+                    continue;
+                }
+
+                if (!record.session && record.expirationDate > 0.0 && record.expirationDate < now) {
+                    ++expired;
                     continue;
                 }
 
@@ -341,32 +289,33 @@ void ImportCookiesFromPath(ICoreWebView2* webview,
                 else ++imported;
             }
 
-            Log(L"COOKIE: " + std::to_wstring(imported) + L" eklendi, " +
-                std::to_wstring(failed) + L" başarısız");
-            if (imported == 0) {
-                MessageBoxW(g_mainHwnd,
-                            L"Cookie dosyasındaki cookie'ler WebView2'ye eklenemedi.",
-                            kAppTitle, MB_OK | MB_ICONWARNING);
-            }
+            Log(L"COOKIE: " + std::to_wstring(imported) + L" added, " +
+                std::to_wstring(failed) + L" failed");
+            status = L"Added " + std::to_wstring(imported) + L", expired " +
+                     std::to_wstring(expired) + L", invalid " + std::to_wstring(failed) + L".";
+            added = imported;
+            if (imported > 0) SaveSessionMarker(Utf8ToWide(padre::CookieNameList(cookies)));
         }
     }
 
-    if (executeNow && !g_localStorageScript.empty()) {
+    // A file with localStorage only has no cookie to look for later.
+    if (cookies.empty()) SaveSessionMarker(L";localStorage;");
+
+    if (!g_localStorageScript.empty()) {
         const std::wstring script = g_localStorageScript + L"location.reload();";
         webview->ExecuteScript(
             script.c_str(),
             Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
                 [](HRESULT hr, PCWSTR) -> HRESULT {
-                    if (FAILED(hr)) Log(L"LOCAL_STORAGE: uygulama geçersiz hr=0x" +
+                    if (FAILED(hr)) Log(L"LOCAL_STORAGE: apply failed hr=0x" +
                                         Hex(static_cast<unsigned long>(hr)));
                     return S_OK;
                 }).Get());
+    } else if (added > 0) {
+        webview->Reload();
     }
-}
-
-void ImportCookiesFromExeDir(ICoreWebView2* webview) {
-    const std::filesystem::path cookiePath = FindCookieImportFile();
-    if (!cookiePath.empty()) ImportCookiesFromPath(webview, cookiePath);
+    g_localStorageScript.clear();
+    return status;
 }
 
 const std::wstring& GetInjectedScript() {
@@ -374,13 +323,9 @@ const std::wstring& GetInjectedScript() {
     static std::wstring script;
     if (built) return script;
     built = true;
-    if (g_opt.safe) {
-        Log(L"LITE: enjeksiyon KAPALI (--safe)");
-        return script;
-    }
     const std::wstring path = GetExeDir() + L"\\lite-main.js";
     script = ReadTextFileUtf8(path);
-    Log((script.empty() ? L"LITE: dosya yok/bos: " : L"LITE: ") + path);
+    Log((script.empty() ? L"LITE: file missing or empty: " : L"LITE: ") + path);
     return script;
 }
 
@@ -390,7 +335,7 @@ void ApplyLockedSettings(ICoreWebView2* wv, bool allowDevTools) {
 
     s->put_IsScriptEnabled(TRUE);
     s->put_AreDefaultScriptDialogsEnabled(TRUE);
-    s->put_IsWebMessageEnabled(FALSE);   // guvenlik: profiler ExecuteScript ile pull edilir
+    s->put_IsWebMessageEnabled(FALSE);   // security: recording data is pulled with ExecuteScript
     s->put_AreHostObjectsAllowed(FALSE);
     s->put_AreDevToolsEnabled(allowDevTools ? TRUE : FALSE);
     s->put_AreDefaultContextMenusEnabled(TRUE);
@@ -408,8 +353,8 @@ void ApplyLockedSettings(ICoreWebView2* wv, bool allowDevTools) {
     ComPtr<ICoreWebView2Settings6> s6;
     if (SUCCEEDED(s.As(&s6))) s6->put_IsSwipeNavigationEnabled(FALSE);
     ComPtr<ICoreWebView2Settings8> s8;
-    if (SUCCEEDED(s.As(&s8)) && !g_opt.safe && !g_opt.keepSmartScreen) {
-        // Her navigasyonda Microsoft'a URL itibar sorgusu gitmesini ve gecikmeyi kapatir.
+    if (SUCCEEDED(s.As(&s8))) {
+        // Avoids a URL reputation request to Microsoft, and its delay, on every navigation.
         s8->put_IsReputationCheckingRequired(FALSE);
     }
 }
@@ -448,13 +393,13 @@ void SpawnPopupWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
 
     auto popup = std::make_unique<PopupWindow>();
     HWND hwnd = CreateWindowExW(
-        0, kPopupClass, L"Sign in - Padre Terminal",
+        0, kPopupClass, L"Padre Terminal",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, 520, 680,
         g_mainHwnd, nullptr, GetModuleHandleW(nullptr), popup.get());
 
     if (!hwnd) {
-        Log(L"POPUP penceresi oluşturulamadı");
+        Log(L"POPUP window could not be created");
         args->put_Handled(TRUE);
         deferral->Complete();
         return;
@@ -483,7 +428,7 @@ void SpawnPopupWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
                     }
                 }
                 if (!ok) {
-                    Log(L"POPUP denetleyicisi kurulamadı hr=0x" + Hex(static_cast<unsigned long>(hr)));
+                    Log(L"POPUP controller setup failed hr=0x" + Hex(static_cast<unsigned long>(hr)));
                     if (PopupAlive(rawPopup)) PostMessageW(rawPopup->hwnd, WM_CLOSE, 0, 0);
                 }
                 args->put_Handled(TRUE);
@@ -492,7 +437,7 @@ void SpawnPopupWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
             }).Get());
 
     if (FAILED(callHr)) {
-        Log(L"POPUP CreateCoreWebView2Controller çağrısı başarısız hr=0x" + Hex(static_cast<unsigned long>(callHr)));
+        Log(L"POPUP CreateCoreWebView2Controller call failed hr=0x" + Hex(static_cast<unsigned long>(callHr)));
         args->put_Handled(TRUE);
         DestroyWindow(hwnd);
         deferral->Complete();
@@ -522,20 +467,8 @@ void AttachDiagnosticHotkeys(ICoreWebView2Controller* ctrl) {
                     OpenControlPanel();
                     args->put_Handled(TRUE);
                     break;
-                case 'M':
-                    g_telemetry.OpenTaskManager();
-                    args->put_Handled(TRUE);
-                    break;
                 case 'E':
-                    g_telemetry.ExportDump();
-                    args->put_Handled(TRUE);
-                    break;
-                case 'T':
-                    g_telemetry.ToggleTrace();
-                    args->put_Handled(TRUE);
-                    break;
-                case 'G':
-                    g_telemetry.TriggerGarbageCollection();
+                    if (!g_capture.Export()) OpenControlPanel();  // the panel says why
                     args->put_Handled(TRUE);
                     break;
                 default:
@@ -565,20 +498,24 @@ std::wstring ResolveSafeCorsOrigin(ICoreWebView2WebResourceRequest* req) {
 void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHwnd) {
     wv->add_NavigationStarting(
         Callback<ICoreWebView2NavigationStartingEventHandler>(
-            [isPopup](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+            [isPopup, ownerHwnd](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                 CoTaskStr uri;
                 if (SUCCEEDED(args->get_Uri(&uri.ptr)) && uri.ptr) {
                     const std::wstring url(uri.ptr);
-                    const bool allowed = padre::IsTelegramUri(url) ||
-                        (isPopup ? padre::IsPopupUrlAllowed(url, g_opt.allowHosts)
-                                 : padre::IsMainNavAllowed(url, g_opt.allowHosts));
+                    const bool allowed =
+                        isPopup ? padre::IsPopupUrlAllowed(url, g_opt.allowHosts)
+                                : padre::IsMainNavAllowed(url, g_opt.allowHosts);
                     if (!allowed) {
                         args->put_Cancel(TRUE);
+                        // A login flow that began on about:blank would leave an empty window behind.
+                        if (isPopup && padre::IsBlockedLoginUrl(url)) {
+                            PostMessageW(ownerHwnd, WM_CLOSE, 0, 0);
+                        }
                     } else if (!isPopup && padre::ToLower(url) != L"about:blank") {
                         g_currentMainUrl = url;
                     }
                     Log(std::wstring(isPopup ? L"NAV(popup) " : L"NAV ") +
-                        (allowed ? L"izinli   " : L"ENGELLI  ") + padre::RedactUrl(url));
+                        (allowed ? L"allowed  " : L"BLOCKED  ") + padre::RedactUrl(url));
                 }
                 return S_OK;
             }).Get(),
@@ -594,8 +531,8 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                 if (SUCCEEDED(args->get_Uri(&uri.ptr)) && uri.ptr) url = uri.ptr;
 
                 const bool allowed = padre::IsPopupUrlAllowed(url, g_opt.allowHosts);
-                Log(std::wstring(L"POPUP istek: ") + padre::RedactUrl(url) +
-                    (allowed ? L"  [izinli]" : L"  [engelli]") + (userInitiated ? L"  user" : L""));
+                Log(std::wstring(L"POPUP request: ") + padre::RedactUrl(url) +
+                    (allowed ? L"  [allowed]" : L"  [blocked]") + (userInitiated ? L"  user" : L""));
 
                 if (allowed) {
                     SpawnPopupWindow(args);
@@ -604,7 +541,8 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
 
                 args->put_Handled(TRUE);
                 std::wstring host;
-                if (userInitiated && (padre::ExtractHttpsHost(url, host) || padre::IsTelegramUri(url))) {
+                if (userInitiated && !padre::IsBlockedLoginUrl(url) &&
+                    padre::ExtractHttpsHost(url, host)) {
                     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 }
                 return S_OK;
@@ -622,7 +560,7 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
         return;
     }
 
-    // SPA route degisikliklerinde (pushState) g_currentMainUrl guncel kalsin (/trenches tespiti icin).
+    // Keeps g_currentMainUrl current on SPA route changes (pushState), for /trenches detection.
     wv->add_SourceChanged(
         Callback<ICoreWebView2SourceChangedEventHandler>(
             [](ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
@@ -653,7 +591,7 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                     }
                 }
                 Log(L"PROCESS FAILED " + detail);
-                g_telemetry.OnProcessFailed(detail);
+                g_capture.Note("WebView2 process failed: " + WideToUtf8(detail));
 
                 switch (kind) {
                 case COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED:
@@ -668,8 +606,8 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                         wchar_t hm[16]{};
                         swprintf_s(hm, L"%02d:%02d", static_cast<int>(st.wHour), static_cast<int>(st.wMinute));
                         SetWindowTextW(ownerHwnd,
-                            (g_baseTitle + L"  - sayfa yeniden başlatıldı " + hm).c_str());
-                        Log(L"sayfa otomatik yeniden yüklendi");
+                            (g_baseTitle + L"  - page reloaded " + hm).c_str());
+                        Log(L"page reloaded automatically");
                     } else {
                         PostMessageW(ownerHwnd, kMsgCrashLoop, 0, 0);
                     }
@@ -681,52 +619,26 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
             }).Get(),
         nullptr);
 
-    // Genisletilmis telemetri / RUM susturma + opsiyonel /trenches kurallari (WebResourceRequested).
-    const bool enableWrr = !g_opt.safe &&
-        (!g_opt.noBlockTelemetry || g_opt.blockTwitter || g_opt.hideThumbs || g_opt.staticThumbs);
+    // Telemetry / RUM blocking + optional /trenches rules (WebResourceRequested).
+    const bool enableWrr = !g_opt.noBlockTelemetry || g_opt.staticThumbs;
     if (enableWrr) {
-        std::vector<const wchar_t*> blockPatterns;
+        std::vector<std::wstring> blockPatterns;
         if (!g_opt.noBlockTelemetry) {
-            blockPatterns = {
-                L"https://trade.padre.gg/frontend-logs*",
-                L"https://trade.padre.gg/token-interactions/hover*",
-                L"https://trade.padre.gg/cdn-cgi/rum*",
-                L"https://terminal.pump.fun/frontend-logs*",
-                L"https://terminal.pump.fun/token-interactions/hover*",
-                L"https://terminal.pump.fun/cdn-cgi/rum*",
-                L"https://static.cloudflareinsights.com/*",
-                L"https://dd.padre.gg/*",
-                L"https://*.datadoghq.com/*",
-                L"https://*.datadoghq.eu/*",
-                L"https://*.datadoghq-browser-agent.com/*",
-                L"https://mixpanel.com/*",
-                L"https://*.mixpanel.com/*",
-                L"https://*.google-analytics.com/*",
-                L"https://*.analytics.google.com/*",
-                L"https://*.googletagmanager.com/*",
-                L"https://*.amplitude.com/*",
-                L"https://*.posthog.com/*",
-                L"https://*.sentry.io/*",
-                L"https://*.hotjar.com/*",
-                L"https://*.segment.io/*",
-                L"https://*.segment.com/*"
-            };
+            blockPatterns = padre::BlockFilterPatterns();
         }
-        if (g_opt.blockTwitter) blockPatterns.push_back(L"https://twitter-public.padre.gg/*");
-        if (g_opt.hideThumbs) blockPatterns.push_back(L"https://thumbnails.padre.gg/*");
         if (g_opt.staticThumbs) blockPatterns.push_back(L"https://trade.padre.gg/cdn-cgi/image/*");
 
         ComPtr<ICoreWebView2_22> wv22;
         if (SUCCEEDED(wv->QueryInterface(IID_PPV_ARGS(&wv22))) && wv22) {
-            for (const wchar_t* pat : blockPatterns) {
+            for (const auto& pat : blockPatterns) {
                 wv22->AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    pat,
+                    pat.c_str(),
                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL);
             }
         } else {
-            for (const wchar_t* pat : blockPatterns) {
-                wv->AddWebResourceRequestedFilter(pat, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            for (const auto& pat : blockPatterns) {
+                wv->AddWebResourceRequestedFilter(pat.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
             }
         }
 
@@ -745,7 +657,7 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                     if (g_opt.staticThumbs && padre::IsTrenchesPath(g_currentMainUrl)) {
                         std::wstring rewritten;
                         if (padre::RewriteStaticThumbUrl(uri.ptr, rewritten)) {
-                            g_telemetry.RecordThumbRewritten();
+                            g_capture.OnThumbRewritten();
                             const std::wstring redirHeaders =
                                 L"Location: " + rewritten + L"\r\n"
                                 L"Cache-Control: public, max-age=3600";
@@ -761,18 +673,18 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                         }
                     }
 
-                    // 2) Telemetri & opsiyonel /trenches engelleme
+                    // 2) Telemetry blocking
                     const padre::BlockCategory cat =
-                        padre::ClassifyBlockedRequest(uri.ptr, g_currentMainUrl, g_opt);
+                        padre::ClassifyBlockedRequest(uri.ptr, g_opt);
                     if (cat == padre::BlockCategory::None) return S_OK;
-
-                    g_telemetry.RecordBlocked(cat);
 
                     CoTaskStr method;
                     bool isOptions = false;
                     if (SUCCEEDED(req->get_Method(&method.ptr)) && method.ptr) {
                         isOptions = (padre::ToLower(method.ptr) == L"options");
                     }
+                    g_capture.OnBlocked(padre::BlockCategoryName(cat), method.ptr ? method.ptr : L"",
+                                        padre::RedactUrl(uri.ptr));
                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                     args->get_ResourceContext(&ctx);
                     const bool isScript = (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT);
@@ -806,10 +718,10 @@ void AttachSecurityAndPerfHandlers(ICoreWebView2* wv, bool isPopup, HWND ownerHw
                     return S_OK;
                 }).Get(),
             nullptr);
-        Log(L"C++ telemetri susturma / rewrite (WRR) AKTIF (" +
-            std::to_wstring(blockPatterns.size()) + L" filtre)");
+        Log(L"C++ telemetry blocking / rewrite (WRR) ON (" +
+            std::to_wstring(blockPatterns.size()) + L" filters)");
     } else {
-        Log(L"C++ istek engelleme (WRR) KAPALI");
+        Log(L"C++ request blocking (WRR) OFF");
     }
 }
 
@@ -828,11 +740,11 @@ void SetMainMinimized(bool minimized) {
                           : COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
         }
     }
-    Log(minimized ? L"pencere küçültüldü (IsVisible=false, bellek LOW)"
-                  : L"pencere geri yüklendi (IsVisible=true, bellek NORMAL)");
+    Log(minimized ? L"window minimized (IsVisible=false, memory LOW)"
+                  : L"window restored (IsVisible=true, memory NORMAL)");
 }
 
-// --- Pencere durumu: konum / boyut / büyütülmüş / zoom ----------------------
+// --- Window state: position / size / maximized / zoom ---
 std::wstring GetStatePath() { return GetAppDataDir() + L"\\window.ini"; }
 
 bool ReadIniInt(const wchar_t* key, long& out) {
@@ -900,9 +812,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         ApplyDarkTitleBar(hwnd);
         return 0;
     case WM_TIMER:
-        if (wParam == kTimerTelemetry) {
-            g_telemetry.Tick();
-        }
+        if (wParam == kTimerCapture) g_capture.Tick();
         return 0;
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
@@ -922,30 +832,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_SETFOCUS:
         if (g_mainController) g_mainController->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         return 0;
-    case WM_COPYDATA: {
-        const auto* copyData = reinterpret_cast<COPYDATASTRUCT*>(lParam);
-        if (!copyData || copyData->dwData != kCookieDropData ||
-            copyData->cbData < sizeof(wchar_t) || !copyData->lpData) {
-            return FALSE;
-        }
-        const auto* rawPath = static_cast<const wchar_t*>(copyData->lpData);
-        const size_t chars = copyData->cbData / sizeof(wchar_t);
-        const size_t length = (chars > 0 && rawPath[chars - 1] == L'\0') ? chars - 1 : chars;
-        g_cookieImportPath = std::wstring(rawPath, length);
-        if (g_mainWebView) {
-            ImportCookiesFromPath(g_mainWebView.Get(), g_cookieImportPath, true);
-        }
-        return TRUE;
-    }
     case kMsgBrowserGone:
-        MessageBoxW(hwnd, L"WebView2 süreci kapandı. Uygulama kapanacak; yeniden aç.",
+        MessageBoxW(hwnd, L"The WebView2 process exited. The app will close; open it again.",
                     kAppTitle, MB_OK | MB_ICONERROR);
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
         return 0;
     case kMsgCrashLoop:
         MessageBoxW(hwnd,
-            L"Sayfa sürekli çöküyor. Uygulamayı şu anahtarla başlatmayı dene:\n\n"
-            L"--max-heap=512",
+            g_opt.maxHeapMb > 0
+                ? L"The page keeps crashing. Try a higher JS memory limit, "
+                  L"or set it to 0 (no limit) in the control panel."
+                : L"The page keeps crashing. Close other applications and restart Padre Terminal.",
             kAppTitle, MB_OK | MB_ICONWARNING);
         return 0;
     case WM_CLOSE:
@@ -953,7 +850,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
-        KillTimer(hwnd, kTimerTelemetry);
+        g_capture.Shutdown();
+        KillTimer(hwnd, kTimerCapture);
         PostQuitMessage(0);
         return 0;
     default:
@@ -961,176 +859,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 }
 
-enum PanelControlId {
-    kPanelSafe = 1001,
-    kPanelTelemetry,
-    kPanelDebugAll,
-    kPanelDebugNetwork,
-    kPanelProfile,
-    kPanelTrace,
-    kPanelDevtools,
-    kPanelNoEco,
-    kPanelKeepSmartScreen,
-    kPanelStaticThumbs,
-    kPanelPerfCss,
-    kPanelBlockTwitter,
-    kPanelBlockChart,
-    kPanelHideBars,
-    kPanelHideThumbs,
-    kPanelBatchWs,
-    kPanelMaxHeapEdit,
-    kPanelCdpPortEdit,
-    kPanelBatchMsEdit,
-    kPanelStatRoute,
-    kPanelStatFps,
-    kPanelStatWsMsg,
-    kPanelStatWsBytes,
-    kPanelStatHttpCount,
-    kPanelStatHttpRate,
-    kPanelStatCpuLoaf,
-    kPanelStatCpuLt,
-    kPanelStatDom,
-    kPanelApply = 1101,
-    kPanelClose,
-};
-
-HWND AddPanelControl(HWND parent, const wchar_t* className, const wchar_t* text,
-                     DWORD style, int id, int x, int y, int w, int h) {
-    return CreateWindowExW(
-        0, className, text, style | WS_CHILD | WS_VISIBLE,
-        x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-        GetModuleHandleW(nullptr), nullptr);
-}
-
-void AddPanelTooltip(HWND control, const wchar_t* text) {
-    if (!g_panelTooltipHwnd || !control) return;
-    TOOLINFOW tool{ sizeof(tool) };
-    tool.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
-    tool.hwnd = GetParent(control);
-    tool.uId = reinterpret_cast<UINT_PTR>(control);
-    tool.lpszText = const_cast<wchar_t*>(text);
-    SendMessageW(g_panelTooltipHwnd, TTM_ADDTOOL, 0, reinterpret_cast<LPARAM>(&tool));
-}
-
-void SetPanelStatText(int id, const std::wstring& text) {
-    if (!g_panelHwnd) return;
-    SetWindowTextW(GetDlgItem(g_panelHwnd, id), text.c_str());
-}
-
-void SetPanelStatsUnavailable() {
-    SetPanelStatText(kPanelStatRoute, L"—");
-    SetPanelStatText(kPanelStatFps, L"—");
-    SetPanelStatText(kPanelStatWsMsg, L"—");
-    SetPanelStatText(kPanelStatWsBytes, L"—");
-    SetPanelStatText(kPanelStatHttpCount, L"—");
-    SetPanelStatText(kPanelStatHttpRate, L"—");
-    SetPanelStatText(kPanelStatCpuLoaf, L"—");
-    SetPanelStatText(kPanelStatCpuLt, L"—");
-    SetPanelStatText(kPanelStatDom, L"—");
-}
-
-void RefreshPanelStats() {
-    if (!g_mainWebView || !g_panelHwnd) return;
-    const wchar_t* expr =
-        L"(function(){"
-        L"const s=window.__PADRE_PROF__?window.__PADRE_PROF__.summary():null;"
-        L"if(!s)return null;"
-        L"const elapsed=Number(s.meta&&s.meta.elapsedSec)||0;"
-        L"const routes=(s.meta&&s.meta.routes)||[];"
-        L"const route=routes.length?routes[routes.length-1].path:\"/\";"
-        L"const h=s.health||{}, ws=(s.websockets&&s.websockets.totals)||{};"
-        L"const cpu=s.cpuBlocking||{}, loaf=cpu.longAnimationFrames||{}, lt=cpu.longTasks||{};"
-        L"const dom=s.domChurn||{}, http=(s.http&&s.http.topByCount)||[];"
-        L"let httpCount=0; for(const item of http)httpCount+=Number(item.count)||0;"
-        L"const f=n=>Number(n||0).toFixed(1).replace(/\\.0$/,\"\");"
-        L"return [f(elapsed),route,f(h.avgFps),f(h.jankOver50ms),"
-        L"f(ws.recvMsgPerSec),String(ws.activeSockets||0)+\"/\"+String(ws.totalSockets||0),"
-        L"f(ws.recvKBPerSec),String(httpCount),f(elapsed?httpCount/elapsed:0),"
-        L"String(loaf.count||0),f(loaf.blockingMs),String(lt.count||0),"
-        L"f(lt.totalMs),f(dom.perSec)].join(\"|\");"
-        L"})()";
-
-    g_mainWebView->ExecuteScript(
-        expr,
-        Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-            [](HRESULT hr, PCWSTR resultJson) -> HRESULT {
-                if (FAILED(hr) || !resultJson || !g_panelHwnd) return S_OK;
-                const std::string raw = padre::telem_util::ToUtf8(resultJson);
-                if (raw == "null" || raw.empty()) {
-                    SetPanelStatsUnavailable();
-                    return S_OK;
-                }
-                std::string value;
-                if (!padre::telem_util::ExtractJsonStringField(
-                        std::string("{\"v\":") + raw + "}", "v", value)) {
-                    SetPanelStatsUnavailable();
-                    return S_OK;
-                }
-                const std::vector<std::wstring> parts =
-                    padre::Split(padre::telem_util::FromUtf8(value), L'|');
-                if (parts.size() < 14) {
-                    SetPanelStatsUnavailable();
-                    return S_OK;
-                }
-                SetPanelStatText(kPanelStatRoute, parts[0] + L" sn / " + parts[1]);
-                SetPanelStatText(kPanelStatFps,
-                                 parts[2] + L" / >50ms: " + parts[3]);
-                SetPanelStatText(kPanelStatWsMsg, parts[4] + L" msg/sn");
-                SetPanelStatText(kPanelStatWsBytes,
-                                 parts[5] + L" açık · " + parts[6] + L" KB/sn");
-                SetPanelStatText(kPanelStatHttpCount, parts[7] + L" istek");
-                SetPanelStatText(kPanelStatHttpRate, parts[8] + L" /sn");
-                SetPanelStatText(kPanelStatCpuLoaf, L"LoAF " + parts[9]);
-                SetPanelStatText(kPanelStatCpuLt,
-                                 parts[10] + L"ms · LT " + parts[11] +
-                                 L" (" + parts[12] + L"ms)");
-                SetPanelStatText(kPanelStatDom, parts[13]);
-                return S_OK;
-            }).Get());
-}
-
-void SetPanelCheck(HWND parent, int id, bool checked) {
-    SendMessageW(GetDlgItem(parent, id), BM_SETCHECK,
-                 checked ? BST_CHECKED : BST_UNCHECKED, 0);
-}
-
-bool PanelCheck(int id) {
-    return IsDlgButtonChecked(g_panelHwnd, id) == BST_CHECKED;
-}
-
-std::wstring PanelEditText(int id) {
-    wchar_t text[32]{};
-    GetDlgItemTextW(g_panelHwnd, id, text,
-                    static_cast<int>(sizeof(text) / sizeof(text[0])));
-    return text;
-}
-
-int PanelEditInt(int id, int fallback) {
-    const std::wstring text = PanelEditText(id);
-    int value = 0;
-    if (!padre::ParseStrictInt(text, value)) return fallback;
-    return value;
-}
-
-std::wstring BuildPanelStatusText() {
-    std::wstring status = L"Durum: ";
-    if (g_opt.safe) status += L"SAFE";
-    else if (g_opt.debugAll) status += L"DEBUG-ALL";
-    else if (g_opt.debug) status += L"DEBUG";
-    else status += L"NORMAL";
-    if (!g_opt.noBlockTelemetry) status += L" | Telemetri";
-    if (g_opt.staticThumbs || g_opt.perfCss || g_opt.blockTwitter ||
-        g_opt.blockChartPreload || g_opt.hideBars || g_opt.hideThumbs ||
-        g_opt.batchMs > 0) {
-        status += L" | /trenches optimizasyon";
-    }
-    return status;
-}
-
 void RestartWithPanelArgs(const std::wstring& args) {
     wchar_t exePath[MAX_PATH]{};
     if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
-        MessageBoxW(g_panelHwnd, L"Exe yolu alınamadı.", kAppTitle, MB_OK | MB_ICONERROR);
+        MessageBoxW(g_panelHwnd, L"The exe path is unavailable.", kAppTitle, MB_OK | MB_ICONERROR);
         return;
     }
 
@@ -1144,7 +876,7 @@ void RestartWithPanelArgs(const std::wstring& args) {
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        MessageBoxW(g_panelHwnd, L"Uygulama yeniden başlatılamadı.",
+        MessageBoxW(g_panelHwnd, L"The app could not be restarted.",
                     kAppTitle, MB_OK | MB_ICONERROR);
         return;
     }
@@ -1154,205 +886,161 @@ void RestartWithPanelArgs(const std::wstring& args) {
     if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_CLOSE, 0, 0);
 }
 
-void ApplyPanelAndRestart() {
-    padre::Options panel = g_opt;
-    panel.safe = PanelCheck(kPanelSafe);
-    panel.noBlockTelemetry = !PanelCheck(kPanelTelemetry);
-    panel.debugAll = PanelCheck(kPanelDebugAll);
-    panel.debugNetwork = PanelCheck(kPanelDebugNetwork);
-    panel.profile = PanelCheck(kPanelProfile);
-    panel.trace = PanelCheck(kPanelTrace);
-    panel.devtools = PanelCheck(kPanelDevtools);
-    panel.noEco = PanelCheck(kPanelNoEco);
-    panel.keepSmartScreen = PanelCheck(kPanelKeepSmartScreen);
-    panel.staticThumbs = PanelCheck(kPanelStaticThumbs);
-    panel.perfCss = PanelCheck(kPanelPerfCss);
-    panel.blockTwitter = PanelCheck(kPanelBlockTwitter);
-    panel.blockChartPreload = PanelCheck(kPanelBlockChart);
-    panel.hideBars = PanelCheck(kPanelHideBars);
-    panel.hideThumbs = PanelCheck(kPanelHideThumbs);
+ComPtr<ICoreWebView2Controller> g_panelController;
 
-    panel.debug = panel.debugAll || panel.debugNetwork || panel.profile || panel.trace;
-    panel.maxHeapMb = PanelEditInt(kPanelMaxHeapEdit, panel.maxHeapMb);
-    panel.cdpPort = PanelEditInt(kPanelCdpPortEdit, 0);
-    panel.batchMs = PanelCheck(kPanelBatchWs)
-        ? PanelEditInt(kPanelBatchMsEdit, 250)
-        : 0;
-    if (panel.maxHeapMb < 128 || panel.maxHeapMb > 4096) panel.maxHeapMb = 384;
-    if (panel.cdpPort < 0 || panel.cdpPort > 65535) panel.cdpPort = 0;
-    if (panel.batchMs < 0 || panel.batchMs > 2000) panel.batchMs = 250;
+void PostToPanel(ICoreWebView2* panel, const padre::json::Value& v) {
+    panel->PostWebMessageAsJson(Utf8ToWide(padre::json::Dump(v)).c_str());
+}
 
-    const std::wstring args = padre::BuildControlPanelArgs(panel);
-    RestartWithPanelArgs(args);
+void PostSession(ICoreWebView2* panel, bool signedIn) {
+    padre::json::Value v = padre::json::Value::Obj();
+    v.Set("type", "session").Set("signedIn", signedIn);
+    PostToPanel(panel, v);
+}
+
+// Signed in = at least one imported cookie is still in the profile. The site itself is not asked.
+void SendSessionState(ICoreWebView2* panel) {
+    const std::wstring names = LoadSessionMarker();
+    if (names.empty()) return PostSession(panel, false);
+    if (names == L";localStorage;") return PostSession(panel, true);
+
+    ComPtr<ICoreWebView2_2> webview2;
+    ComPtr<ICoreWebView2CookieManager> manager;
+    if (!g_mainWebView || FAILED(g_mainWebView.As(&webview2)) ||
+        FAILED(webview2->get_CookieManager(&manager)) || !manager) {
+        return PostSession(panel, false);
+    }
+    manager->GetCookies(kStartUrl,
+        Callback<ICoreWebView2GetCookiesCompletedHandler>(
+            [target = ComPtr<ICoreWebView2>(panel), list = WideToUtf8(names)](
+                HRESULT hr, ICoreWebView2CookieList* cookies) -> HRESULT {
+                bool found = false;
+                UINT count = 0;
+                if (SUCCEEDED(hr) && cookies) cookies->get_Count(&count);
+                for (UINT i = 0; i < count && !found; ++i) {
+                    ComPtr<ICoreWebView2Cookie> cookie;
+                    CoTaskStr name;
+                    if (SUCCEEDED(cookies->GetValueAtIndex(i, &cookie)) && cookie &&
+                        SUCCEEDED(cookie->get_Name(&name.ptr)) && name.ptr) {
+                        found = padre::ListHasCookie(list, WideToUtf8(name.ptr));
+                    }
+                }
+                PostSession(target.Get(), found);
+                return S_OK;
+            }).Get());
+}
+
+// Removes cookies and site storage (a token may live in either). The HTTP cache is kept.
+void ClearSession(ICoreWebView2* panel) {
+    ComPtr<ICoreWebView2_13> webview13;
+    ComPtr<ICoreWebView2Profile> profile;
+    ComPtr<ICoreWebView2Profile2> profile2;
+    HRESULT hr = E_FAIL;
+    if (g_mainWebView && SUCCEEDED(g_mainWebView.As(&webview13)) &&
+        SUCCEEDED(webview13->get_Profile(&profile)) && profile && SUCCEEDED(profile.As(&profile2))) {
+        hr = profile2->ClearBrowsingData(
+            static_cast<COREWEBVIEW2_BROWSING_DATA_KINDS>(
+                COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES | COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE),
+            Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>(
+                [target = ComPtr<ICoreWebView2>(panel)](HRESULT result) -> HRESULT {
+                    padre::json::Value v = padre::json::Value::Obj();
+                    v.Set("type", "msg").Set("text", SUCCEEDED(result) ? "Cookies cleared." : "Could not clear cookies.");
+                    PostToPanel(target.Get(), v);
+                    if (SUCCEEDED(result)) {
+                        SaveSessionMarker(L"");
+                        PostSession(target.Get(), false);
+                        if (g_mainWebView) g_mainWebView->Reload();
+                    }
+                    return S_OK;
+                }).Get());
+    }
+    if (FAILED(hr)) {
+        padre::json::Value v = padre::json::Value::Obj();
+        v.Set("type", "msg").Set("text", "Could not clear cookies.");
+        PostToPanel(panel, v);
+    }
+}
+
+void OnPanelMessage(ICoreWebView2* panel, const std::wstring& m) {
+    using padre::json::Value;
+    if (m == L"ready") {
+        std::string flags;
+        for (bool v : { g_opt.staticThumbs, g_opt.perfCss, g_opt.hideBars, g_opt.noEco, g_opt.devtools }) {
+            flags += v ? '1' : '0';
+        }
+        Value state = Value::Obj();
+        state.Set("type", "state").Set("flags", flags).Set("heap", g_opt.maxHeapMb).Set("minutes", g_minutesPerTour);
+        PostToPanel(panel, state);
+        SendSessionState(panel);
+    } else if (m.rfind(L"full ", 0) == 0) {
+        g_minutesPerTour = std::clamp(static_cast<int>(std::wcstol(m.c_str() + 5, nullptr, 10)), 1, 30);
+        // The panel closes so that it does not disturb the measurement. The title shows the clock.
+        if (g_capture.Start(g_minutesPerTour)) PostMessageW(g_panelHwnd, WM_CLOSE, 0, 0);
+        else PostToPanel(panel, g_capture.Status());
+    } else if (m == L"stop") {
+        g_capture.Stop();
+    } else if (m == L"trace") {
+        g_capture.Trace();
+    } else if (m == L"export") {
+        g_capture.Export();
+    } else if (m == L"live") {
+        PostToPanel(panel, g_capture.Status());
+    } else if (m.rfind(L"import\n", 0) == 0 && g_mainWebView) {
+        Value v = Value::Obj();
+        v.Set("type", "msg").Set("text", WideToUtf8(ImportCookiesText(g_mainWebView.Get(), m.substr(7), L"panel")));
+        PostToPanel(panel, v);
+        SendSessionState(panel);
+    } else if (m == L"clear") {
+        ClearSession(panel);  // the button is disabled while a capture is busy
+    } else if (m.rfind(L"apply ", 0) == 0 && m.size() >= 13) {
+        padre::Options o = g_opt;
+        o.staticThumbs = m[6] == L'1';
+        o.perfCss = m[7] == L'1';
+        o.hideBars = m[8] == L'1';
+        o.noEco = m[9] == L'1';
+        o.devtools = m[10] == L'1';
+        o.maxHeapMb = static_cast<int>(std::wcstol(m.c_str() + 12, nullptr, 10));
+        if (o.maxHeapMb != 0 && (o.maxHeapMb < 128 || o.maxHeapMb > 4096)) o.maxHeapMb = 0;
+        RestartWithPanelArgs(padre::BuildControlPanelArgs(o));
+    }
+}
+
+HRESULT OnPanelController(HWND hwnd, HRESULT hr, ICoreWebView2Controller* ctrl) {
+    if (FAILED(hr) || !ctrl) return hr;
+    if (hwnd != g_panelHwnd) return ctrl->Close();
+    g_panelController = ctrl;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    ctrl->put_Bounds(rc);
+    ComPtr<ICoreWebView2> web;
+    ctrl->get_CoreWebView2(&web);
+    web->add_WebMessageReceived(
+        Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+            [](ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                CoTaskStr text;
+                if (SUCCEEDED(args->TryGetWebMessageAsString(&text.ptr)) && text.ptr) {
+                    OnPanelMessage(sender, text.ptr);
+                }
+                return S_OK;
+            }).Get(),
+        nullptr);
+    return web->NavigateToString(ReadTextFileUtf8(GetExeDir() + L"\\panel.html").c_str());
 }
 
 LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_CREATE: {
-        ApplyDarkTitleBar(hwnd);
-        g_panelTooltipHwnd = CreateWindowExW(
-            WS_EX_TOPMOST, TOOLTIPS_CLASS, nullptr, TTS_ALWAYSTIP,
-            0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (g_panelTooltipHwnd) {
-            SendMessageW(g_panelTooltipHwnd, TTM_SETMAXTIPWIDTH, 0, 420);
-            SendMessageW(g_panelTooltipHwnd, TTM_ACTIVATE, TRUE, 0);
-        }
-        AddPanelControl(hwnd, L"STATIC", L"Padre Terminal - Kontrol Paneli",
-                        SS_LEFT, 0, 20, 15, 500, 24);
-        AddPanelControl(hwnd, L"STATIC", BuildPanelStatusText().c_str(),
-                        SS_LEFT, 0, 20, 42, 500, 20);
-
-        const int left = 20;
-        const int right = 285;
-        int y = 78;
-        const wchar_t* labels[] = {
-            L"Safe mode", L"Telemetri engelle", L"Debug all", L"Network debug",
-            L"Profile", L"Trace", L"DevTools", L"No Eco",
-            L"Keep SmartScreen", L"Static thumbs", L"Perf CSS", L"Block Twitter",
-            L"Block chart preload", L"Hide bars", L"Hide thumbnails", L"Batch WebSocket",
-        };
-        const wchar_t* descriptions[] = {
-            L"Enjeksiyon, telemetri engelleme ve istek yeniden yazma davranışını kapatır.",
-            L"Frontend logs, RUM, Datadog, Mixpanel, Analytics ve Sentry isteklerini bastırır.",
-            L"Süreç, CDP, ağ, profiler ve DevTools durumunu aynı anda açar.",
-            L"CDP Network ve WebSocket sayaçlarını açar.",
-            L"FPS, takılma, LoAF/LT, DOM, HTTP ve WebSocket profilini açar.",
-            L"Chrome trace'i otomatik başlatır.",
-            L"F12/DevTools erişimini açar.",
-            L"Windows EcoQoS kısıtlamasını kapatır.",
-            L"Microsoft SmartScreen URL kontrolünü açık bırakır.",
-            L"/trenches thumbnail'larını 64x64 ve anim=false yapar.",
-            L"Animasyon, transition ve backdrop-filter etkilerini azaltır.",
-            L"/trenches'te twitter-public.padre.gg isteğini engeller.",
-            L"/trenches'te charting_library preload'unu bekletir.",
-            L"/trenches'te barları gizler ve 3 kolon düzenini tam ekran yapar.",
-            L"/trenches'te thumbnail hostunu engeller ve gizler.",
-            L"WebSocket mesajlarını belirlenen ms aralığında paketler.",
-        };
-        const int ids[] = {
-            kPanelSafe, kPanelTelemetry, kPanelDebugAll, kPanelDebugNetwork,
-            kPanelProfile, kPanelTrace, kPanelDevtools, kPanelNoEco,
-            kPanelKeepSmartScreen, kPanelStaticThumbs, kPanelPerfCss, kPanelBlockTwitter,
-            kPanelBlockChart, kPanelHideBars, kPanelHideThumbs, kPanelBatchWs,
-        };
-        for (int i = 0; i < 16; ++i) {
-            const int x = (i < 8) ? left : right;
-            const int row = (i < 8) ? i : i - 8;
-            HWND control = AddPanelControl(hwnd, L"BUTTON", labels[i],
-                                           BS_AUTOCHECKBOX, ids[i],
-                                           x, y + row * 32, 245, 24);
-            AddPanelTooltip(control, descriptions[i]);
-        }
-
-        AddPanelControl(hwnd, L"STATIC", L"Max heap (MB)",
-                        SS_LEFT, 0, 20, 350, 120, 20);
-        HWND maxHeapEdit = AddPanelControl(
-            hwnd, L"EDIT", std::to_wstring(g_opt.maxHeapMb).c_str(),
-            ES_AUTOHSCROLL | WS_BORDER, kPanelMaxHeapEdit, 145, 346, 80, 24);
-        AddPanelTooltip(maxHeapEdit, L"V8 maksimum eski alan boyutu (128-4096 MB).");
-        AddPanelControl(hwnd, L"STATIC", L"CDP port (0 = kapalı)",
-                        SS_LEFT, 0, 245, 350, 150, 20);
-        HWND cdpPortEdit = AddPanelControl(
-            hwnd, L"EDIT", std::to_wstring(g_opt.cdpPort).c_str(),
-            ES_AUTOHSCROLL | WS_BORDER, kPanelCdpPortEdit, 395, 346, 80, 24);
-        AddPanelTooltip(cdpPortEdit, L"127.0.0.1 üzerinde CDP portu; 0 kapalıdır.");
-        AddPanelControl(hwnd, L"STATIC", L"Batch ms",
-                        SS_LEFT, 0, 20, 392, 120, 20);
-        HWND batchEdit = AddPanelControl(
-            hwnd, L"EDIT", std::to_wstring(g_opt.batchMs > 0 ? g_opt.batchMs : 250).c_str(),
-            ES_AUTOHSCROLL | WS_BORDER, kPanelBatchMsEdit, 145, 388, 80, 24);
-        AddPanelTooltip(batchEdit, L"WebSocket paketleme süresi (0-2000 ms).");
-
-        AddPanelControl(hwnd, L"BUTTON", L"Uygula ve yeniden baslat",
-                        BS_PUSHBUTTON, kPanelApply, 20, 445, 220, 34);
-        AddPanelControl(hwnd, L"BUTTON", L"Kapat",
-                        BS_PUSHBUTTON, kPanelClose, 260, 445, 110, 34);
-
-        AddPanelControl(hwnd, L"STATIC", L"CANLI İSTATİSTİKLER",
-                        SS_LEFT, 0, 20, 505, 500, 22);
-        AddPanelControl(hwnd, L"STATIC", L"Süre / Route",
-                        SS_LEFT, 0, 20, 538, 130, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatRoute, 155, 538, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"FPS / Takılma",
-                        SS_LEFT, 0, 20, 568, 130, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatFps, 155, 568, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"WebSocket",
-                        SS_LEFT, 0, 20, 598, 130, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatWsMsg, 155, 598, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatWsBytes, 155, 620, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"HTTP (fetch/xhr)",
-                        SS_LEFT, 0, 20, 650, 130, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatHttpCount, 155, 650, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatHttpRate, 155, 672, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"JS Blok (LoAF / LT)",
-                        SS_LEFT, 0, 20, 702, 130, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatCpuLoaf, 155, 702, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatCpuLt, 155, 724, 345, 22);
-        AddPanelControl(hwnd, L"STATIC", L"DOM Değişim/sn",
-                        SS_LEFT, 0, 20, 754, 130, 22);
-        AddPanelControl(hwnd, L"STATIC", L"—",
-                        SS_LEFT, kPanelStatDom, 155, 754, 345, 22);
-
-        SetPanelCheck(hwnd, kPanelSafe, g_opt.safe);
-        SetPanelCheck(hwnd, kPanelTelemetry, !g_opt.noBlockTelemetry);
-        SetPanelCheck(hwnd, kPanelDebugAll, g_opt.debugAll);
-        SetPanelCheck(hwnd, kPanelDebugNetwork, g_opt.debugNetwork);
-        SetPanelCheck(hwnd, kPanelProfile, g_opt.profile);
-        SetPanelCheck(hwnd, kPanelTrace, g_opt.trace);
-        SetPanelCheck(hwnd, kPanelDevtools, g_opt.devtools);
-        SetPanelCheck(hwnd, kPanelNoEco, g_opt.noEco);
-        SetPanelCheck(hwnd, kPanelKeepSmartScreen, g_opt.keepSmartScreen);
-        SetPanelCheck(hwnd, kPanelStaticThumbs, g_opt.staticThumbs);
-        SetPanelCheck(hwnd, kPanelPerfCss, g_opt.perfCss);
-        SetPanelCheck(hwnd, kPanelBlockTwitter, g_opt.blockTwitter);
-        SetPanelCheck(hwnd, kPanelBlockChart, g_opt.blockChartPreload);
-        SetPanelCheck(hwnd, kPanelHideBars, g_opt.hideBars);
-        SetPanelCheck(hwnd, kPanelHideThumbs, g_opt.hideThumbs);
-        SetPanelCheck(hwnd, kPanelBatchWs, g_opt.batchMs > 0);
-        SetTimer(hwnd, kPanelStatsTimer, 1000, nullptr);
-        RefreshPanelStats();
+    if (msg == WM_SIZE && g_panelController) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        g_panelController->put_Bounds(rc);
         return 0;
     }
-    case WM_COMMAND:
-        if (HIWORD(wParam) == BN_CLICKED) {
-            if (LOWORD(wParam) == kPanelApply) ApplyPanelAndRestart();
-            else if (LOWORD(wParam) == kPanelClose) DestroyWindow(hwnd);
-        }
+    if (msg == WM_DESTROY) {
+        if (g_panelController) g_panelController->Close();
+        g_panelController.Reset();
+        g_panelHwnd = nullptr;
         return 0;
-    case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE) DestroyWindow(hwnd);
-        return 0;
-    case WM_TIMER:
-        if (wParam == kPanelStatsTimer) RefreshPanelStats();
-        return 0;
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN:
-        SetTextColor(reinterpret_cast<HDC>(wParam), RGB(230, 233, 239));
-        SetBkMode(reinterpret_cast<HDC>(wParam), TRANSPARENT);
-        return reinterpret_cast<LRESULT>(GetStockObject(BLACK_BRUSH));
-    case WM_CTLCOLOREDIT:
-        SetTextColor(reinterpret_cast<HDC>(wParam), RGB(230, 233, 239));
-        SetBkColor(reinterpret_cast<HDC>(wParam), RGB(11, 14, 20));
-        return reinterpret_cast<LRESULT>(GetStockObject(BLACK_BRUSH));
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        KillTimer(hwnd, kPanelStatsTimer);
-        if (g_panelHwnd == hwnd) g_panelHwnd = nullptr;
-        g_panelTooltipHwnd = nullptr;
-        return 0;
-    default:
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 void OpenControlPanel() {
@@ -1361,14 +1049,32 @@ void OpenControlPanel() {
         SetForegroundWindow(g_panelHwnd);
         return;
     }
+    if (!g_env) return;
+    g_capture.Note("control panel opened during recording");
+
+    // 940x520 logical pixels of content, shrunk to fit the work area of the current monitor.
+    const UINT dpi = GetDpiForWindow(g_mainHwnd);
+    MONITORINFO monitor{ sizeof(monitor) };
+    GetMonitorInfoW(MonitorFromWindow(g_mainHwnd, MONITOR_DEFAULTTONEAREST), &monitor);
+    const RECT& work = monitor.rcWork;
+    RECT frame{ 0, 0, MulDiv(940, dpi, 96), MulDiv(520, dpi, 96) };
+    AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    const int width = std::min<int>(frame.right - frame.left, work.right - work.left);
+    const int height = std::min<int>(frame.bottom - frame.top, work.bottom - work.top);
     g_panelHwnd = CreateWindowExW(
-        WS_EX_TOPMOST, kPanelClass, L"Padre Terminal - Kontrol Paneli",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, 560, 835,
+        0, kPanelClass, L"Padre Terminal - Control Panel", WS_OVERLAPPEDWINDOW,
+        work.left + (work.right - work.left - width) / 2,
+        work.top + (work.bottom - work.top - height) / 2, width, height,
         g_mainHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!g_panelHwnd) return;
+    ApplyDarkTitleBar(g_panelHwnd);
     ShowWindow(g_panelHwnd, SW_SHOW);
-    UpdateWindow(g_panelHwnd);
+    const HWND hwnd = g_panelHwnd;
+    g_env->CreateCoreWebView2Controller(
+        hwnd, Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+            [hwnd](HRESULT hr, ICoreWebView2Controller* ctrl) -> HRESULT {
+                return OnPanelController(hwnd, hr, ctrl);
+            }).Get());
 }
 
 LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1407,7 +1113,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 }
 
-// --- Baslangic akisi ---------------------------------------------------------
+// --- Startup flow ---
 void StartNavigation() {
     if (!g_mainWebView) return;
     Log(std::wstring(L"Navigate -> ") + kStartUrl);
@@ -1417,13 +1123,13 @@ void StartNavigation() {
 void InjectThenNavigate() {
     const std::wstring& script = GetInjectedScript();
     const std::wstring optScript = BuildOptimizerConfigScript(g_opt);
-    const std::wstring startupScript = g_localStorageScript + optScript + script;
+    const std::wstring startupScript = optScript + script;
     const HRESULT addHr = startupScript.empty() ? S_FALSE :
         g_mainWebView->AddScriptToExecuteOnDocumentCreated(
             startupScript.c_str(),
             Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
                 [](HRESULT hr, PCWSTR) -> HRESULT {
-                    if (FAILED(hr)) Log(L"STARTUP_SCRIPT: kayıt başarısız hr=0x" +
+                    if (FAILED(hr)) Log(L"STARTUP_SCRIPT: registration failed hr=0x" +
                                         Hex(static_cast<unsigned long>(hr)));
                     StartNavigation();
                     return S_OK;
@@ -1431,7 +1137,7 @@ void InjectThenNavigate() {
     if (!startupScript.empty() && SUCCEEDED(addHr)) {
         return;
     }
-    if (FAILED(addHr)) Log(L"STARTUP_SCRIPT: kayıt çağrısı başarısız hr=0x" +
+    if (FAILED(addHr)) Log(L"STARTUP_SCRIPT: registration call failed hr=0x" +
                            Hex(static_cast<unsigned long>(addHr)));
     StartNavigation();
 }
@@ -1449,7 +1155,7 @@ void AttachMainEventLogging() {
                 CoTaskStr src;
                 sender->get_Source(&src.ptr);
                 if (src.ptr) g_currentMainUrl = src.ptr;
-                Log(std::wstring(L"NAV tamam  ok=") + (ok ? L"1" : L"0") + L"  hata=" +
+                Log(std::wstring(L"NAV done  ok=") + (ok ? L"1" : L"0") + L"  error=" +
                     std::to_wstring(static_cast<int>(status)) + L"  " +
                     (src.ptr ? padre::RedactUrl(src.ptr) : std::wstring()));
                 return S_OK;
@@ -1470,14 +1176,14 @@ void AttachMainEventLogging() {
 
 HRESULT OnControllerCreated(HRESULT ctrlHr, ICoreWebView2Controller* ctrl) {
     if (FAILED(ctrlHr) || !ctrl) {
-        Log(L"WebView2 denetleyicisi kurulamadı hr=0x" + Hex(static_cast<unsigned long>(ctrlHr)));
-        MessageBoxW(g_mainHwnd, L"WebView2 denetleyicisi oluşturulamadı.", kAppTitle, MB_OK | MB_ICONERROR);
+        Log(L"WebView2 controller setup failed hr=0x" + Hex(static_cast<unsigned long>(ctrlHr)));
+        MessageBoxW(g_mainHwnd, L"The WebView2 controller could not be created.", kAppTitle, MB_OK | MB_ICONERROR);
         PostQuitMessage(1);
         return ctrlHr;
     }
     g_mainController = ctrl;
     ctrl->get_CoreWebView2(&g_mainWebView);
-    Log(L"denetleyici hazır");
+    Log(L"controller ready");
 
     ComPtr<ICoreWebView2Controller2> ctrl2;
     if (SUCCEEDED(ctrl->QueryInterface(IID_PPV_ARGS(&ctrl2))) && ctrl2) {
@@ -1494,26 +1200,20 @@ HRESULT OnControllerCreated(HRESULT ctrlHr, ICoreWebView2Controller* ctrl) {
 
     if (!g_mainWebView) return S_OK;
 
-    if (g_cookieImportPath.empty()) {
-        ImportCookiesFromExeDir(g_mainWebView.Get());
-    } else {
-        ImportCookiesFromPath(g_mainWebView.Get(), g_cookieImportPath);
-    }
     ApplyLockedSettings(g_mainWebView.Get(), g_opt.devtools);
 
     AttachSecurityAndPerfHandlers(g_mainWebView.Get(), false, g_mainHwnd);
     AttachMainEventLogging();
-    g_telemetry.AttachWebView(g_mainWebView.Get());
-    if (g_opt.debug) {
-        SetTimer(g_mainHwnd, kTimerTelemetry, 5000, nullptr);
-    }
+    const std::wstring recorderScript = ReadTextFileUtf8(GetExeDir() + L"\\recorder.js");
+    if (recorderScript.empty()) Log(L"RECORDER: recorder.js missing or empty; no FPS or long-task numbers");
+    g_capture.Init(g_mainHwnd, kTimerCapture, g_baseTitle, g_env.Get(), g_mainWebView.Get(), recorderScript);
     InjectThenNavigate();
     return S_OK;
 }
 
 HRESULT OnEnvCreated(HRESULT envHr, ICoreWebView2Environment* env) {
     if (FAILED(envHr) || !env) {
-        Log(L"WebView2 ortamı kurulamadı hr=0x" + Hex(static_cast<unsigned long>(envHr)));
+        Log(L"WebView2 environment setup failed hr=0x" + Hex(static_cast<unsigned long>(envHr)));
         MessageBoxW(g_mainHwnd,
             L"Microsoft Edge WebView2 Runtime was not found or could not be started.",
             kAppTitle, MB_OK | MB_ICONERROR);
@@ -1521,11 +1221,10 @@ HRESULT OnEnvCreated(HRESULT envHr, ICoreWebView2Environment* env) {
         return envHr;
     }
     g_env = env;
-    g_telemetry.AttachEnvironment(env);
 
     CoTaskStr ver;
     env->get_BrowserVersionString(&ver.ptr);
-    Log(std::wstring(L"WebView2 runtime ") + (ver.ptr ? ver.ptr : L"?") + L"  - ortam hazır");
+    Log(std::wstring(L"WebView2 runtime ") + (ver.ptr ? ver.ptr : L"?") + L"  - environment ready");
 
     const HRESULT hr = env->CreateCoreWebView2Controller(
         g_mainHwnd,
@@ -1534,8 +1233,8 @@ HRESULT OnEnvCreated(HRESULT envHr, ICoreWebView2Environment* env) {
                 return OnControllerCreated(ctrlHr, ctrl);
             }).Get());
     if (FAILED(hr)) {
-        Log(L"CreateCoreWebView2Controller çağrısı başarısız hr=0x" + Hex(static_cast<unsigned long>(hr)));
-        MessageBoxW(g_mainHwnd, L"WebView2 denetleyicisi oluşturulamadı.", kAppTitle, MB_OK | MB_ICONERROR);
+        Log(L"CreateCoreWebView2Controller call failed hr=0x" + Hex(static_cast<unsigned long>(hr)));
+        MessageBoxW(g_mainHwnd, L"The WebView2 controller could not be created.", kAppTitle, MB_OK | MB_ICONERROR);
         PostQuitMessage(1);
     }
     return S_OK;
@@ -1555,10 +1254,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         LocalFree(argvW);
     }
     g_opt = padre::ParseArgs(argv);
-    g_cookieImportPath = FindCookieImportArg(g_opt);
 
     if (g_opt.help) {
-        MessageBoxW(nullptr, padre::UsageText().c_str(), L"Padre Terminal - anahtarlar",
+        MessageBoxW(nullptr, padre::UsageText().c_str(), L"Padre Terminal - switches",
                     MB_OK | MB_ICONINFORMATION);
         return 0;
     }
@@ -1567,23 +1265,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (g_opt.explicitArgs) {
             MessageBoxW(nullptr,
-                L"Padre Terminal zaten çalışıyor; yeni anahtarlar UYGULANMADI.\n"
-                L"Önce açık pencereyi kapatıp tekrar başlat.",
+                L"Padre Terminal is already running; the new switches were NOT applied.\n"
+                L"Close the open window first, then start it again.",
                 kAppTitle, MB_OK | MB_ICONINFORMATION);
         }
         HWND existing = FindWindowW(kMainClass, nullptr);
         if (existing) {
-            if (!g_cookieImportPath.empty()) {
-                const std::wstring path = g_cookieImportPath.wstring();
-                COPYDATASTRUCT copyData{};
-                copyData.dwData = kCookieDropData;
-                copyData.cbData = static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t));
-                copyData.lpData = const_cast<wchar_t*>(path.c_str());
-                DWORD_PTR result = 0;
-                SendMessageTimeoutW(existing, WM_COPYDATA, 0,
-                                    reinterpret_cast<LPARAM>(&copyData),
-                                    SMTO_ABORTIFHUNG, 5000, &result);
-            }
             if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
         }
@@ -1604,20 +1291,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             }
         }
     }
-    Log(L"==== Padre Terminal başladı ====");
+    Log(L"==== Padre Terminal started ====");
     {
         std::wstring cl;
         for (size_t i = 1; i < argv.size(); ++i) {
             cl += L" ";
             cl += argv[i];
         }
-        Log(L"komut satırı:" + (cl.empty() ? std::wstring(L" (yok)") : cl));
+        Log(L"command line:" + (cl.empty() ? std::wstring(L" (none)") : cl));
     }
-    for (const auto& u : g_opt.unknown) Log(L"UYARI: tanınmayan anahtar: " + u);
-
-    if (g_opt.safe) g_baseTitle += L"  [SAFE]";
-    else if (g_opt.debugAll) g_baseTitle += L"  [DEBUG-ALL]";
-    else if (g_opt.debug) g_baseTitle += L"  [DEBUG]";
+    for (const auto& u : g_opt.unknown) Log(L"WARNING: unknown switch: " + u);
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1678,11 +1361,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     if (!g_mainHwnd) return 1;
 
-    g_telemetry.Init(appDir, g_opt, g_mainHwnd, Log);
-
     ShowWindow(g_mainHwnd, (saved.valid && saved.maximized) ? SW_SHOWMAXIMIZED : nCmdShow);
     UpdateWindow(g_mainHwnd);
-    Log(L"pencere gösterildi");
+    Log(L"window shown");
 
     auto options = Make<CoreWebView2EnvironmentOptions>();
     const std::wstring browserArgs = padre::BuildBrowserArgs(g_opt);
@@ -1690,15 +1371,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     options->put_IsCustomCrashReportingEnabled(TRUE);
     options->put_ExclusiveUserDataFolderAccess(TRUE);
 
-    // Ek takip-engelleme katmaninin CPU yukunu kapat (hedefli C++ WRR engellemesi devrede).
+    // Turns off the extra tracking-prevention layer to save CPU (targeted blocking is active).
     ComPtr<ICoreWebView2EnvironmentOptions5> opts5;
-    if (!g_opt.safe && SUCCEEDED(options.As(&opts5)) && opts5) {
+    if (SUCCEEDED(options.As(&opts5)) && opts5) {
         opts5->put_EnableTrackingPrevention(FALSE);
     }
 
     const std::wstring udfPath = GetIsolatedUdfPath();
     Log(L"udf=" + udfPath);
-    Log(L"tarayıcı bayrakları: " + (browserArgs.empty() ? std::wstring(L"(yok)") : browserArgs));
+    Log(L"browser flags: " + (browserArgs.empty() ? std::wstring(L"(none)") : browserArgs));
 
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, udfPath.c_str(), options.Get(),
@@ -1708,7 +1389,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             }).Get());
 
     if (FAILED(hr)) {
-        Log(L"CreateCoreWebView2EnvironmentWithOptions başarısız hr=0x" + Hex(static_cast<unsigned long>(hr)));
+        Log(L"CreateCoreWebView2EnvironmentWithOptions failed hr=0x" + Hex(static_cast<unsigned long>(hr)));
         MessageBoxW(g_mainHwnd, L"The WebView2 environment could not be started.", kAppTitle, MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -1719,8 +1400,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
 
-    Log(L"==== kapanıyor ====");
-    g_telemetry.Shutdown();
+    Log(L"==== closing ====");
     if (g_mainController) g_mainController->Close();
     g_mainWebView.Reset();
     g_mainController.Reset();

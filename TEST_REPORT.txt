@@ -1,25 +1,19 @@
 PadreTerminal validation report
-Generated: 2026-12-28
+Generated: 2027-01-01
+Scope: Level 4 (all but tuning on the target machine)
 
-Local validation (Linux host)
-- PASS: CMake configure for the portable logic-test target.
-- PASS: CMake build of logic_test.
-- PASS: CTest logic_test.
-- PASS: Direct test runner: 86 passed, 0 failed.
-- PASS: Node.js syntax check for extension/lite-main.js.
+Run on a Linux host
+- PASS: logic_test 110/110, recorder_test 67/67, lite-main.test.js 7/7.
+- PASS: recorder_test under AddressSanitizer/UBSan; the writer thread under ThreadSanitizer
+  (before the last iframe fix, which does not touch threading).
+- PASS: JSON parser and masking fuzzed with 200,000 mutated inputs.
+- PASS: end to end with headless Chromium 159: the CDP sequence of capture.h (driven by a test harness),
+  worker, cross-origin iframe, WebSocket, SSE, coverage, bodies and trace, replayed into the real
+  Recorder. No planted secret in the output outside saved JS source.
+- PASS: panel.html rendered at 940x520 and 910x455 without window overflow (fake data).
+- PASS: main.cpp and capture.h type-check against hand-written stand-in Windows/WebView2 headers.
+  This catches C++ errors, NOT wrong SDK signatures.
 
-Not run locally
-- Windows GUI application (PadreTerminal.exe) build and runtime test were not run.
-  This workspace is running on Linux and does not have MSVC, the Windows SDK,
-  or the Windows resource compiler required by the Win32/WebView2 application.
-- .github/workflows/windows.yml provides the Windows x64 build/test/package job.
-  It downloads the pinned Microsoft.Web.WebView2 SDK package, builds the app,
-  runs CTest, and uploads PadreTerminal-win-x64.zip. A v* tag also publishes
-  that ZIP as a GitHub Release.
-
-Important
-- This ZIP is a source/build package, not a precompiled Windows executable.
-- The project was reconstructed from the supplied implementation notes because
-  the complete original crispy-doodle-main source archive was not present among
-  the available files. Missing cookie import/parser and Windows resource files
-  are included in this reconstruction; see SOURCE_NOTES.md.
+Not run
+- No compile of src/main.cpp or src/capture.h with MSVC and the real SDK. No run on Windows.
+- Nothing against the real site; nothing on a 2-core / 4 GB machine.

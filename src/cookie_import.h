@@ -398,4 +398,15 @@ inline bool ParseCookieImportText(const std::string& text,
     return ParseNetscapeCookieText(text, cookies);
 }
 
+// Session marker: names (never values) of the imported cookies, as ";a;b;".
+inline std::string CookieNameList(const std::vector<CookieRecord>& cookies) {
+    std::string list = ";";
+    for (const auto& c : cookies) list += c.name + ";";
+    return list;
+}
+
+inline bool ListHasCookie(const std::string& list, const std::string& name) {
+    return !name.empty() && list.find(";" + name + ";") != std::string::npos;
+}
+
 } // namespace padre

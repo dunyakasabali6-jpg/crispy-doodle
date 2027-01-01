@@ -16,8 +16,12 @@ if(WIN32)
     add_executable(PadreTerminal WIN32
         src/main.cpp
         src/cookie_import.h
-        src/debug_telemetry.h
         src/logic.h
+        src/capture.h
+        src/recorder.h
+        src/report.h
+        src/mask.h
+        src/json.h
         src/resource.h
         src/app.rc
     )
@@ -32,9 +36,15 @@ if(WIN32)
     )
     add_custom_command(TARGET PadreTerminal POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/extension/lite-main.js"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/web/lite-main.js"
                 "$<TARGET_FILE_DIR:PadreTerminal>/lite-main.js"
-        COMMENT "Copying lite-main.js next to the exe")
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/web/panel.html"
+                "$<TARGET_FILE_DIR:PadreTerminal>/panel.html"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/web/recorder.js"
+                "$<TARGET_FILE_DIR:PadreTerminal>/recorder.js"
+        COMMENT "Copying the page scripts and panel next to the exe")
 endif()
 
 # Windows-independent parser/URL/options tests (also run on CI before packaging).
@@ -46,3 +56,13 @@ else()
     target_compile_options(logic_test PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME logic_test COMMAND logic_test)
+
+find_package(Threads REQUIRED)
+add_executable(recorder_test tests/recorder_test.cpp)
+target_link_libraries(recorder_test PRIVATE Threads::Threads)
+if(MSVC)
+    target_compile_options(recorder_test PRIVATE /W4 /EHsc /utf-8)
+else()
+    target_compile_options(recorder_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME recorder_test COMMAND recorder_test)

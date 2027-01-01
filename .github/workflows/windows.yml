@@ -17,6 +17,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Unit tests - page script (Node)
+        run: node tests/lite-main.test.js
+
       - name: Install WebView2 SDK
         shell: pwsh
         run: |
@@ -44,9 +47,10 @@ jobs:
           $package = 'dist/PadreTerminal'
           New-Item -ItemType Directory -Force -Path $package | Out-Null
           Copy-Item 'build/Release/PadreTerminal.exe' $package
-          Copy-Item 'extension/lite-main.js' $package
+          Copy-Item 'src/web/lite-main.js' $package
+          Copy-Item 'src/web/panel.html' $package
+          Copy-Item 'src/web/recorder.js' $package
           Copy-Item 'README.md' $package
-          if (Test-Path 'cookies.example.json') { Copy-Item 'cookies.example.json' $package }
           Compress-Archive -Path "$package/*" -DestinationPath 'PadreTerminal-win-x64.zip' -Force
 
       - name: Upload build artifact

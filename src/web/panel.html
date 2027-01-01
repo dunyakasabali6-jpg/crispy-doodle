@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Padre Terminal control panel</title>
+<style>
+:root{color-scheme:dark;--bg:#080809;--panel:#131315;--raised:#1c1c1f;--line:#242426;--text:#ededef;--muted:#929296;--accent:#86efac;--ink:#0b1a11;--rec:#e5484d;--mono:"Geist Mono","Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+html,body{height:100%;overflow:hidden}
+body{display:grid;grid-template-columns:216px minmax(0,1fr);grid-template-rows:minmax(0,1fr);background:var(--bg);color:var(--text);font:14px/1.35 "Geist","Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;user-select:none}
+aside{display:flex;flex-direction:column;min-height:0;overflow:auto;padding:12px;border-right:1px solid var(--line)}
+nav{display:grid;gap:4px;margin-bottom:12px}
+nav button{display:flex;align-items:center;justify-content:space-between;height:36px;padding:0 14px;border:0;border-radius:99px;background:none;color:var(--text);font:inherit;font-weight:500;cursor:pointer}
+nav button:hover{background:var(--panel)}
+nav button:active{background:var(--line)}
+nav button[aria-selected=true]{background:var(--raised);color:var(--accent)}
+.dirty nav [data-tab=tweaks]::after{content:"";width:7px;height:7px;border-radius:50%;background:var(--accent)}
+.dock{display:grid;gap:10px;margin-top:auto;padding:12px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+label{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer}
+small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
+.status{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:13px}
+#dot{width:8px;height:8px;border-radius:50%;border:1.5px solid var(--muted)}
+.on #dot{background:var(--rec);border-color:var(--rec)}
+#state{flex:1;min-width:0}
+#clock{width:100%;text-align:right;font:12px var(--mono);color:var(--muted)}
+.track{font-size:11px;color:var(--muted)}
+.track div{height:4px;margin-top:3px;border-radius:2px;background:var(--line);overflow:hidden}
+.track i{display:block;width:0;height:100%;background:var(--rec);transition:width .3s linear}
+.t2 #m1::after{content:" complete"}
+.t2 #bar1{background:var(--muted)}
+input[type=checkbox]{appearance:none;flex:none;position:relative;width:38px;height:22px;border-radius:99px;background:#34343a;cursor:pointer;transition:background .12s}
+input[type=checkbox]::before{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#c9c9ce;transition:transform .12s}
+input[type=checkbox]:checked{background:var(--accent)}
+input[type=checkbox]:checked::before{background:var(--ink);transform:translateX(16px)}
+input#rec:checked{background:var(--rec)}
+input#rec:checked::before{background:#fff}
+input[type=checkbox]:hover:enabled{filter:brightness(1.15)}
+input[type=checkbox]:active:enabled{filter:brightness(1.35)}
+input:disabled{opacity:.45;cursor:default}
+input[type=number]{width:62px;height:28px;padding:0 4px 0 10px;border:1px solid var(--line);border-radius:99px;background:var(--bg);color:var(--text);font:13px var(--mono)}
+input[type=number]:hover{border-color:var(--muted)}
+:focus-visible,.btn:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+main{position:relative;display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;padding:12px 16px}
+section{display:flex;flex:1;flex-direction:column;gap:10px;min-height:0;overflow:auto}
+.head{display:flex;flex:none;align-items:center;gap:16px;min-height:34px}
+h1{margin-right:auto;font-size:20px;font-weight:600}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}
+.panel{padding:0 16px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+h2,#why{display:flex;align-items:center;min-height:42px;border-bottom:1px solid var(--line);font-size:14px;font-weight:600}
+#why{font-size:13px;font-weight:400;color:var(--muted)}
+.row{height:54px;border-bottom:1px solid var(--line)}
+.row:last-child,dl div:last-child,li:last-child{border:0}
+dl div,li{display:flex;align-items:center;justify-content:space-between;gap:12px;height:30px;border-bottom:1px solid var(--line)}
+li{height:36px}
+dt,li span+span{color:var(--muted)}
+dd,li span+span{font-family:var(--mono);white-space:nowrap}
+ol{list-style:none}
+li span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li span+span{font-size:12px}
+.restart{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:auto;padding:8px 8px 8px 18px;background:var(--panel);border:1px solid var(--line);border-radius:99px}
+#pending{font-size:13px;color:var(--muted)}
+.dirty:not(.on) #pending{color:var(--accent)}
+button.pill,.btn{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 16px;border:1px solid var(--line);border-radius:99px;background:var(--raised);color:var(--text);font-family:inherit;font-size:13px;font-weight:600;line-height:1;white-space:nowrap;cursor:pointer;transition:background .12s,border-color .12s}
+button.pill:hover:enabled,.btn:hover{border-color:var(--muted)}
+button.pill:active:enabled,.btn:active{background:var(--line)}
+button.pill:disabled{opacity:.4;cursor:default}
+.dirty button#apply:enabled{background:var(--accent);border-color:var(--accent);color:var(--ink)}
+.dirty button#apply:enabled:active{filter:brightness(.88)}
+kbd{font:11px var(--mono);color:var(--muted)}
+.session{max-width:480px;width:100%;padding:16px}
+#drop{display:grid;justify-items:center;gap:12px;padding:28px 16px;border:1px dashed var(--muted);border-radius:10px;text-align:center;color:var(--muted)}
+.btn input{position:absolute;inset:0;width:100%;opacity:0;cursor:pointer}
+#session{display:grid;justify-items:start;gap:12px}
+#session p:first-child{font-weight:600;color:var(--accent)}
+#msg{max-height:36px;overflow:auto;font-size:12px;overflow-wrap:anywhere;user-select:text}
+#msg:empty{display:none}
+.drag:not(.in) main::after{content:"Drop to import cookies";position:absolute;inset:8px;display:grid;place-items:center;background:var(--bg);border:2px dashed var(--accent);border-radius:12px;color:var(--accent);font-weight:600;pointer-events:none}
+@media (prefers-reduced-motion:reduce){*,*::before{transition:none!important}}
+</style>
+</head>
+<body>
+<aside>
+  <nav role="tablist">
+    <button role="tab" data-tab="tweaks" aria-selected="true">Tweaks</button>
+    <button role="tab" data-tab="capture" aria-selected="false">Capture</button>
+    <button role="tab" data-tab="session" aria-selected="false">Session</button>
+  </nav>
+  <div class="dock">
+    <label><span>Full capture<small>reloads the page</small></span><input id="rec" type="checkbox" role="switch"></label>
+    <div class="status" role="status"><i id="dot"></i><span id="state">Idle</span><span id="clock">—</span></div>
+    <div class="track"><span id="m1">Measure</span><div><i id="bar1"></i></div></div>
+    <div class="track"><span>Audit</span><div><i id="bar2"></i></div></div>
+    <label><small>Minutes per tour</small><input id="minutes" type="number" min="1" max="30" value="3"></label>
+  </div>
+</aside>
+<main>
+  <section id="t-tweaks">
+    <div class="head"><h1>Tweaks</h1></div>
+    <div class="cols">
+      <div class="panel">
+        <h2>/trenches</h2>
+        <label class="row">Static thumbnails<input id="thumbs" type="checkbox" role="switch"></label>
+        <label class="row">Disable effects<input id="fx" type="checkbox" role="switch"></label>
+        <label class="row">Hide bars<input id="bars" type="checkbox" role="switch"></label>
+      </div>
+      <div class="panel">
+        <h2>Advanced</h2>
+        <label class="row"><span>JS memory limit<small>MB, 0 = none, max 4096</small></span><input id="heap" type="number" min="0" max="4096" value="0"></label>
+        <label class="row">Disable EcoQoS<input id="eco" type="checkbox" role="switch"></label>
+        <label class="row">DevTools<input id="dev" type="checkbox" role="switch"></label>
+      </div>
+    </div>
+    <div class="restart"><span id="pending">These settings take effect after restart.</span><button id="apply" class="pill">Apply and restart</button></div>
+  </section>
+  <section id="t-capture" hidden>
+    <div class="head">
+      <h1>Capture</h1>
+      <label>Trace 10s<input id="trace" type="checkbox" role="switch"></label>
+      <button id="export" class="pill">Export <kbd>Ctrl+Shift+E</kbd></button>
+    </div>
+    <div class="cols">
+      <div class="panel">
+        <h2>Live</h2>
+        <dl>
+          <div><dt>CPU %</dt><dd id="cpu">—</dd></div>
+          <div><dt>RAM MB</dt><dd id="ram">—</dd></div>
+          <div><dt>FPS</dt><dd id="fps">—</dd></div>
+          <div><dt>Jank frames</dt><dd id="jank">—</dd></div>
+          <div><dt>Requests/s</dt><dd id="rps">—</dd></div>
+          <div><dt>WS messages/s</dt><dd id="wsps">—</dd></div>
+          <div><dt>Downloaded MB</dt><dd id="mb">—</dd></div>
+          <div><dt>Blocked</dt><dd id="blocked">—</dd></div>
+        </dl>
+      </div>
+      <div class="panel">
+        <p id="why">No data until a capture is running.</p>
+        <ol id="top"></ol>
+      </div>
+    </div>
+  </section>
+  <section id="t-session" hidden>
+    <div class="head"><h1>Session</h1></div>
+    <div class="panel session">
+      <div id="drop">
+        <span>Signed out. Drop cookies.txt or JSON anywhere in this window.</span>
+        <label class="btn">Choose file<input id="file" type="file" accept=".txt,.json"></label>
+      </div>
+      <div id="session" hidden>
+        <p>Signed in</p>
+        <button id="clear" class="pill">Clear cookies</button>
+        <small>Clearing signs you out and removes the site’s saved settings.</small>
+      </div>
+    </div>
+  </section>
+  <p id="msg" role="status"></p>
+</main>
+
+<script>
+// Browser-only stand-in. It is skipped inside the app, where chrome.webview exists.
+if (!window.chrome?.webview) {
+  const mode = new URLSearchParams(location.search).get('demo') || 'idle';
+  let on = ['measure', 'audit', 'waiting', 'tracing'].includes(mode), tracing = mode === 'tracing';
+  let listener, signed = mode === 'signedin';
+  const emit = (m) => setTimeout(() => listener({ data: m }));
+  const session = () => emit({ type: 'session', signedIn: signed });
+  const say = (text) => emit({ type: 'msg', text });
+  window.chrome = window.chrome || {};
+  window.chrome.webview = {
+    addEventListener: (_, f) => { listener = f; },
+    postMessage: (s) => {
+      const v = (x) => on && mode !== 'waiting' ? x : null;
+      if (s === 'ready') { emit({ type: 'state', flags: '10000', heap: 0, minutes: 3 }); session(); }
+      else if (s === 'clear') { signed = false; session(); say('Demo: cookies cleared.'); }
+      else if (s.startsWith('import')) { signed = true; session(); say('Added 12, expired 0, invalid 0.'); }
+      else if (s.startsWith('full')) on = true;
+      else if (s === 'stop') on = false;
+      else if (s === 'trace') { tracing = true; setTimeout(() => { tracing = false; }, 10000); }
+      else if (s === 'live') emit({
+        type: 'live', recording: on, busy: on || mode === 'saving', tracing,
+        tour: mode === 'audit' ? 2 : 1, elapsed: 72, length: 180,
+        state: mode === 'saving' ? 'Saving...' : tracing ? 'Tracing...' : on ? 'Recording' : 'Idle',
+        cpu: v(12.4), ram: v(612), fps: v(58), jank: v(3), requestRate: v(4.2), messageRate: v(31.5), bytes: v(19293798), blocked: v(14),
+        top: v([812, 455, 230, 96, 41].map((kb, i) => ({ url: `https://example.invalid/demo/assets/very-long-demo-file-name-for-truncation-${i + 1}.js?v=1`, bytes: kb * 1024 }))) || []
+      });
+    }
+  };
+}
+</script>
+<script>
+const $ = (id) => document.getElementById(id);
+const host = window.chrome.webview;
+const toggles = ['thumbs', 'fx', 'bars', 'eco', 'dev'];
+const clock = (s) => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+const show = (id, value, digits = 0) => { $(id).textContent = value == null ? '—' : value.toFixed(digits); };
+const settings = () => toggles.map((i) => +$(i).checked).join('') + ' ' + (+$('heap').value || 0);
+const body = document.body;
+
+const tab = (name) => {
+  for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== 't-' + name;
+  for (const b of document.querySelectorAll('nav button')) b.setAttribute('aria-selected', b.dataset.tab === name);
+};
+for (const b of document.querySelectorAll('nav button')) b.onclick = () => tab(b.dataset.tab);
+
+let applied = null, recording = false, lastMessage = '';
+function mark() {
+  body.classList.toggle('dirty', applied !== null && settings() !== applied);
+  $('pending').textContent = recording ? 'Stop the capture before applying.'
+    : body.classList.contains('dirty') ? 'Changed, not applied yet.' : 'These settings take effect after restart.';
+}
+$('t-tweaks').oninput = mark;
+
+// A switch keeps the clicked position briefly, so an older reply cannot flip it back.
+const held = {};
+const sync = (id, on) => { if ($(id).checked === on || !(held[id] > Date.now())) { $(id).checked = on; held[id] = 0; } };
+$('rec').onchange = (e) => {
+  held.rec = Date.now() + 1500;
+  host.postMessage(e.target.checked ? 'full ' + (parseInt($('minutes').value, 10) || 3) : 'stop');
+};
+$('trace').onchange = (e) => {
+  held.trace = Date.now() + 1500;
+  e.target.disabled = true;
+  host.postMessage('trace');
+};
+$('export').onclick = () => host.postMessage('export');
+$('apply').onclick = () => host.postMessage('apply ' + settings());
+
+let signedIn = false, armed = 0;
+const disarm = () => { clearTimeout(armed); armed = 0; $('clear').textContent = 'Clear cookies'; };
+$('clear').onclick = () => {
+  if (!armed) { $('clear').textContent = 'Click again to confirm'; armed = setTimeout(disarm, 4000); return; }
+  disarm();
+  host.postMessage('clear');
+};
+async function send(file) { if (file && !signedIn) host.postMessage('import\n' + await file.text()); }
+$('file').onchange = (e) => { send(e.target.files[0]); e.target.value = ''; };
+
+let depth = 0;
+const drag = (n) => { depth = Math.max(0, n); body.classList.toggle('drag', depth > 0); };
+addEventListener('dragenter', () => drag(depth + 1));
+addEventListener('dragleave', () => drag(depth - 1));
+addEventListener('dragover', (e) => e.preventDefault());
+addEventListener('drop', (e) => {
+  e.preventDefault();
+  drag(0);
+  const file = e.dataTransfer.files[0];
+  if (file && !signedIn) tab('session');
+  send(file);
+});
+addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.shiftKey && e.code === 'KeyE') { e.preventDefault(); host.postMessage('export'); }
+});
+
+function render(m) {
+  recording = m.recording;
+  body.classList.toggle('on', m.recording);
+  body.classList.toggle('t2', m.recording && m.tour === 2);
+  mark();
+  $('state').textContent = m.state;
+  sync('rec', m.recording);
+  $('rec').disabled = !m.recording && m.busy;
+  sync('trace', m.tracing);
+  $('trace').disabled = m.tracing;
+  $('apply').disabled = m.recording;
+  $('clear').disabled = m.busy;
+  $('bar1').style.width = !m.recording ? '0' : m.tour === 1 ? Math.min(100, 100 * m.elapsed / m.length) + '%' : '100%';
+  $('bar2').style.width = m.recording && m.tour === 2 ? Math.min(100, 100 * m.elapsed / m.length) + '%' : '0';
+  $('clock').textContent = m.recording ? clock(m.elapsed) + '/' + clock(m.length) : '—';
+  show('cpu', m.cpu, 1); show('ram', m.ram); show('fps', m.fps); show('jank', m.jank);
+  show('rps', m.requestRate, 1); show('wsps', m.messageRate, 1);
+  show('mb', m.bytes == null ? null : m.bytes / 1048576, 1); show('blocked', m.blocked);
+  if (m.message !== lastMessage) {
+    lastMessage = m.message;
+    if (m.message) $('msg').textContent = $('msg').title = m.message;
+  }
+  $('why').textContent = (!m.recording ? 'No data until a capture is running.'
+    : m.ram == null ? 'Waiting for the first sample.' : 'Top 5 downloads:');
+  $('top').replaceChildren(...(m.top || []).map((t) => {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    const size = document.createElement('span');
+    name.textContent = t.url.split('?')[0].split('/').slice(-2).join('/') || t.url;
+    name.title = t.url;
+    size.textContent = (t.bytes / 1024).toFixed(0) + ' KB';
+    li.append(name, size);
+    return li;
+  }));
+}
+
+host.addEventListener('message', ({ data: m }) => {
+  if (m.type === 'live') render(m);
+  else if (m.type === 'session') {
+    signedIn = m.signedIn;
+    body.classList.toggle('in', signedIn);
+    $('drop').hidden = signedIn;
+    $('session').hidden = !signedIn;
+    disarm();
+  }
+  else if (m.type === 'msg') $('msg').textContent = $('msg').title = m.text;
+  else if (m.type === 'state') {
+    toggles.forEach((i, n) => { $(i).checked = m.flags[n] === '1'; });
+    $('heap').value = m.heap;
+    $('minutes').value = m.minutes;
+    applied = settings();
+    mark();
+  }
+});
+host.postMessage('ready');
+host.postMessage('live');
+setInterval(() => host.postMessage('live'), 1000);
+</script>
+</body>
+</html>

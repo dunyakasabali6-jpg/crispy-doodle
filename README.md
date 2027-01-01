@@ -5,9 +5,9 @@ Windows x64 native wrapper for `https://trade.padre.gg/`, implemented with C++20
 ## Contents
 
 - **Default mode:** preserves the Padre page's appearance and trading/API/WebSocket/auth flows; suppresses only the telemetry endpoints classified in `src/logic.h` and the final WebView2 request handler.
-- **Optional `/trenches` optimizer:** static Cloudflare thumbnails, visual-effect reduction, optional Twitter/chart preload/thumbnail handling, bar layout changes and WebSocket batching. All are opt-in via command-line flags.
-- **Diagnostics:** native WebView2 process sampling, CDP metrics/events, optional Network/WS counters, in-page profiler, JSON dumps and Chrome trace output.
-- **Cookie/localStorage import:** accepts Netscape `cookies.txt` or JSON `cookies.json`. Keep real credential files private; they are excluded from Git by `.gitignore`.
+- **Optional `/trenches` optimizer:** static Cloudflare thumbnails, visual-effect reduction and bar layout changes. All are opt-in via command-line flags.
+- **Recording:** started from the control panel without a restart. Two tours produce `report.md` and raw data on the Desktop.
+- **Sign-in:** by cookie/localStorage import only. Google, Telegram and Turnkey login windows are blocked. Other external links still open in your default browser.
 
 ## Build
 
@@ -27,52 +27,77 @@ The script downloads the pinned WebView2 SDK NuGet package, configures CMake, bu
 # Normal mode: telemetry suppression enabled, original page experience retained
 .\PadreTerminal.exe
 
-# Full diagnostics (DevTools + profiler + Network/WS counters)
-.\PadreTerminal.exe --debug-all
-
-# Start a Chrome trace automatically
-.\PadreTerminal.exe --debug-all --trace
-
-# Turn on the optional /trenches optimizer bundle
+# Turn on all three /trenches options
 .\PadreTerminal.exe --trenches-opt
-
-# Optimizer + diagnostics
-.\PadreTerminal.exe --trenches-opt --debug-all --trace
 
 # Disable telemetry suppression temporarily for A/B comparison
 .\PadreTerminal.exe --no-block-telemetry
-
-# Import a specific cookie JSON/TXT file (pass the path as an extra argument)
-.\PadreTerminal.exe .\cookies.json
 ```
+
+### Sign-in
+
+No cookie file is picked up automatically and none can be passed on the command line. Open the panel (`Ctrl+Shift+Up`) and drop the file on it; the session is then kept in the app profile. Accepted formats are a Netscape `cookies.txt` or a JSON file shaped like this:
+
+```json
+{
+  "cookies": [
+    { "domain": "trade.padre.gg", "name": "NAME", "value": "VALUE", "path": "/",
+      "secure": true, "httpOnly": true, "session": true, "sameSite": "lax" }
+  ],
+  "localStorage": {}
+}
+```
+
+Treat cookie files as passwords: do not share or commit them.
 
 ### Supported flags
 
-`--safe`, `--devtools`, `--no-eco`, `--keep-smartscreen`, `--no-block-telemetry`, `--debug`, `--debug-network`, `--profile`, `--debug-all`, `--trace`, `--cdp-port=PORT`, `--max-heap=MB`, `--static-thumbs`, `--perf-css`, `--block-twitter`, `--block-chart-preload`, `--hide-bars`, `--hide-thumbs`, `--batch-ms=N`, `--trenches-opt`, `--allow-host=host1,host2` and `--extra-args="..."`.
+`--devtools`, `--no-eco`, `--no-block-telemetry`, `--cdp-port=PORT`, `--max-heap=MB`, `--static-thumbs`, `--perf-css`, `--hide-bars`, `--trenches-opt`, `--allow-host=host1,host2` and `--extra-args="..."`.
 
-Press `Ctrl+Shift+Up` in the main application window to open the control panel. It
-shows the current mode and lets you change all supported startup flags. Choosing
-**Uygula ve yeniden baslat** closes the current process and starts a new one with the
-selected options. Hover over a feature for a short description. With `--profile`
-enabled, the panel also refreshes duration/route, FPS/jank, WebSocket, HTTP,
-LoAF/LT and DOM churn statistics.
+No JS memory limit is set unless you pass `--max-heap` (or set it in the control panel).
+
+## Control panel
+
+`Ctrl+Shift+Up` opens it: capture controls and live numbers, the three `/trenches` options, cookie import and the advanced settings. Changing options restarts the app; recording does not.
+
+## Recording
+
+**Full capture** reloads the page and records two tours, 3 minutes each by default (1-30, set in the panel). The panel closes so it does not disturb the numbers; the window title shows `REC mm:ss`. **Stop** ends early. `Ctrl+Shift+E` writes the report so far and opens its folder.
+
+| Tour | Collects | Used for |
+|---|---|---|
+| 1. Measure | requests, WebSocket/SSE sizes and types, errors, long tasks, FPS, CPU/RAM | performance numbers |
+| 2. Audit | the same, plus JS/CSS coverage, text response bodies and message samples | junk detection |
+
+**Trace 10s** saves a Chrome trace, during a capture or on its own.
+
+```
+Desktop\PadreTerminal-<time>\
+  report.md    summary, junk candidates, blocked, /trenches, scripts, unused code, polling, errors
+  raw\         requests, blocked, ws, errors, metrics, bodies.jsonl, coverage.json, trace-N.json, bodies\
+```
+
+Data is written while it arrives. `report.md` is refreshed every 30 s and when the app closes.
+
+Limits: bodies up to 2 MB each and 200 MB per recording, once per URL; 20 message samples per type; coverage is taken for the main page only, not for workers or iframes.
 
 ## Output and privacy
 
-Logs and profiler output are written under `%LOCALAPPDATA%\PadreTerminal\`. The diagnostic code records endpoint summaries and message types, not cookies, auth tokens or raw WebSocket payloads. Treat `cookies.txt` / `cookies.json` as passwords: do not share them or commit them.
+Recordings are masked before they reach the disk:
 
-The optimizer flags are opt-in and route-scoped where stated. Verify trading, wallet, login and order flows in a test account before relying on any custom performance profile. `--safe` disables injected script and request rewriting/blocking.
+- Cookie, authorization, token, API key, session, private key, seed and password fields are hidden. Request headers and POST data are never recorded.
+- Query strings are cut from URLs. Wallet and mint addresses stay.
+- For sign-in and wallet-export endpoints (by host and path), no body or message content is recorded.
+- JS and CSS files are saved as served, except that JWT-shaped strings are hidden.
+
+Masking goes by field name and endpoint, so it cannot catch a secret the site puts in an unexpected place. Look through a recording before you share it. The app log is in `%LOCALAPPDATA%\PadreTerminal\log.txt`.
+
+The optimizer flags are opt-in and route-scoped where stated. Verify trading, wallet and order flows in a test account before relying on any custom performance profile.
 
 ## Notes
 
 - The WebView2 SDK is downloaded during the build; it is not vendored in this repository.
-- The target is Windows x64. A native `.exe` is produced by the Windows workflow, not by the Linux source-validation environment.
+- The target is Windows x64. A native `.exe` is produced by the Windows workflow.
 - WebView2 Evergreen Runtime must be installed on the target PC.
-
-## Existing Edge and MSI paths
-
-- `edge-app\PadreEdge.cmd` opens the real Edge browser with a separate profile.
-- `edge-app\PadreEdge-EXTENSIONS.cmd` opens the extension settings page for the optional
-  `extension\` folder.
-- The existing `build.yml` workflow also stages the portable folder and builds the WiX MSI.
-- `PadreTerminal.exe` and the MSI are unsigned; Smart App Control enforcement may block them.
+- `PadreTerminal.exe` is unsigned; Smart App Control enforcement may block it.
+- The block list is `kBlockRules` in `src/logic.h`.
